@@ -26,6 +26,13 @@ base64 = "0.22"
 # 不引入 tokio 运行时 —— 两套调度混在一起，出问题最难查。
 # TLS 用 rustls + native roots：五平台构建里只有它不需要额外系统库（openssl 在 Windows runner 上很麻烦）。
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-native-roots"] }
+# 前置/后置脚本：嵌入式 QuickJS，脚本在 sidecar 内执行，不进 UI 沙箱。
+rquickjs = { version = "0.15", default-features = false, features = ["std"] }
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
 
 # Keep plugin binaries close to the host app's size: default release settings
 # leave ~20MB of symbols and unoptimized generic code in an OpenDAL-sized backend.

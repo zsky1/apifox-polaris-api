@@ -62,6 +62,8 @@
               <button class="subtab active" data-rt="params">Params<span class="badge" id="bParams"></span></button>
               <button class="subtab" data-rt="headers">Headers<span class="badge" id="bHeaders"></span></button>
               <button class="subtab" data-rt="body">Body<span class="badge" id="bBody"></span></button>
+              <button class="subtab" data-rt="preScript" title="请求发送前执行：可改 Headers / URL / Body、设置变量">前置脚本</button>
+              <button class="subtab" data-rt="postScript" title="收到响应后执行：可读 pm.response、断言、设置变量">后置脚本</button>
             </div>
             <div class="pane" id="reqPane"></div>
           </div>
@@ -77,6 +79,7 @@
               <button class="subtab" data-rv="preview">预览</button>
               <button class="subtab" data-rv="headers">Headers<span class="badge" id="bResH"></span></button>
               <button class="subtab" data-rv="history" title="这个接口在本机的调用记录（最近 10 条，来自 _history/）">历史<span class="badge" id="bHist"></span></button>
+              <button class="subtab" data-rv="script" title="本次前置/后置脚本的日志、断言与错误">脚本</button>
               <span class="sp"></span>
               <button class="tool" id="prettyBtn" title="美化单元格：图片缩略图 + 时间戳转可读时间（再次点击显示原始值）">✦ 美化</button>
               <button class="tool" id="treeExpand" title="展开全部节点">⊞ 展开</button>

@@ -201,7 +201,16 @@ ok('侧边栏样式：重命名按钮与拖拽态', () => {
 
 ok('README 记录了编辑器能力与限制', () => {
   const s = read('README.md');
-  ['.http', '自动保存', '▶', '结果目录', '历史结果', '运行全部', '不执行'].forEach(k => assert(s.includes(k), '缺少 ' + k));
+  ['.http', '自动保存', '▶', '结果目录', '历史结果', '运行全部', '受限 API'].forEach(k => assert(s.includes(k), '缺少 ' + k));
+});
+
+ok('前置/后置脚本：UI 编辑、sidecar 执行、结果面板就位', () => {
+  const html = read('ui/index.html');
+  const app = read('ui/app.js');
+  const rs = read('backend/src/script.rs');
+  ['data-rt="preScript"', 'data-rt="postScript"', 'data-rv="script"'].forEach(k => assert(html.includes(k), '缺少 ' + k));
+  ['scriptBlock', 'scriptBody', 'preScript:', 'postScript:', 'viewScript'].forEach(k => assert(app.includes(k), '缺少 ' + k));
+  ['pm.request.headers.upsert', 'pm.globals', 'CryptoJS', 'client.test', 'run_pre', 'run_post'].forEach(k => assert(rs.includes(k), '缺少 ' + k));
 });
 
 ok('v0.4.0：打开（系统对话框）/ 拖入 / 可反复保存 就位', () => {

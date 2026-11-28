@@ -51,6 +51,7 @@ function newTab(seed){
     method:'GET', url:'', params:[blankRow()], headers:[blankRow()],
     bodyType:'none', body:'', formBody:[blankRow()],
     mpParts:[mpBlank()], mpBoundary:'',
+    preScript:'', postScript:'',
     reqTab:'params', respView:'object', respPath:'', respFilter:'', tableSel:null,
     prettyCells:true, colW:{}, treeOpen:'auto', hiddenCols:{}, sort:{}, colOrder:{},
     response:null
@@ -499,6 +500,18 @@ function mpPartsToSend(t){
       };
     });
 }
+/* ---------- 脚本块：UI 里只存 JS 正文，.http 里存 {% ... %} 包裹 ---------- */
+function scriptBlock(code){
+  const s=String(code||'').trim(); if(!s) return '';
+  if(/^\{%/.test(s)) return s;
+  return '{%\n'+s+'\n%}';
+}
+function scriptBody(block){
+  const s=String(block||'').trim(); if(!s) return '';
+  const m=/^\{%[ \t]*\n?([\s\S]*?)\n?%\}$/.exec(s);
+  return m?m[1].trim():s;
+}
+
 /* tab → 文件里那一段要写的内容。URL 保持 {{var}} 原文（变量只在发送时展开）。 */
 function storeReqFromTab(t){
   const headers=t.headers.filter(r=>r.on!==false&&r.k).map(r=>({k:r.k,v:r.v==null?'':r.v}));
@@ -516,7 +529,8 @@ function storeReqFromTab(t){
     else if(t.bodyType==='form') headers.push({k:'Content-Type',v:'application/x-www-form-urlencoded'});
     else if(t.bodyType==='multipart') headers.push({k:'Content-Type',v:'multipart/form-data; boundary='+multipartBoundaryOf(t)});
   }
-  return { name:t.name, title:t.name, method:t.method, url:t.url, headers, body, bodyType:t.bodyType };
+  return { name:t.name, title:t.name, method:t.method, url:t.url, headers, body, bodyType:t.bodyType,
+    preScript:scriptBlock(t.preScript), postScript:scriptBlock(t.postScript) };
 }
 
 /* 把当前 tab 写回它所属的那一段 */
@@ -528,6 +542,7 @@ async function saveToDoc(t,f){
     res=await DOCS.store.writeRequest(f.r.httpSource.file,{
       line:f.r.httpSource.line, method:t.method, url:req.url,
       headers:req.headers, body:req.body, bodyType:req.bodyType,
+      preScript:req.preScript, postScript:req.postScript,
       interfaceId:f.r.httpSource.interfaceId||(t.docRef&&t.docRef.interfaceId)||null
     },{ baseMtime:t.baseMtime!=null?t.baseMtime:f.g.mtime });
   }catch(e){
@@ -1290,12 +1305,35 @@ function renderReqEditor(){
   $('#bParams').textContent=countRows(t.params)||'';
   $('#bHeaders').textContent=countRows(t.headers)||'';
   $('#bBody').textContent=t.bodyType!=='none'?'•':'';
+  const pb=$$('#reqSubtabs .subtab').find(b=>b.dataset.rt==='preScript');
+  const qb=$$('#reqSubtabs .subtab').find(b=>b.dataset.rt==='postScript');
+  if(pb) pb.classList.toggle('has-script',!!(t.preScript||'').trim());
+  if(qb) qb.classList.toggle('has-script',!!(t.postScript||'').trim());
   const pane=$('#reqPane'); pane.innerHTML='';
   if(t.reqTab==='params'){
     pane.appendChild(kvEditor(t.params,{kPlace:'参数名',vPlace:'参数值',onChange:()=>{ markDirty(t); syncParamsToUrl(t); $('#bParams').textContent=countRows(t.params)||''; persist(); }}));
   }else if(t.reqTab==='headers'){
     pane.appendChild(kvEditor(t.headers,{kPlace:'Header 名',vPlace:'Header 值',onChange:()=>{ markDirty(t); $('#bHeaders').textContent=countRows(t.headers)||''; persist(); }}));
+  }else if(t.reqTab==='preScript'||t.reqTab==='postScript'){
+    pane.appendChild(scriptEditor(t,t.reqTab));
   }else renderBodyEditor(pane,t);
+}
+function scriptEditor(t,which){
+  const key=which==='preScript'?'preScript':'postScript';
+  const wrap=el('div','script-editor');
+  const head=el('div','script-head');
+  head.innerHTML=which==='preScript'
+    ? '<b>前置脚本</b><span>发送前执行 · 可改 Headers / URL / Body、设置变量</span>'
+    : '<b>后置脚本</b><span>收到响应后执行 · 可读 pm.response、断言、设置变量</span>';
+  const ta=el('textarea','script-code'); ta.spellcheck=false;
+  ta.placeholder=which==='preScript'
+    ? 'var ts = String(Date.now());\npm.request.headers.upsert("timestamp", ts);'
+    : 'client.test("状态码 200", function(){ if(pm.response.code!==200) throw new Error("bad"); });';
+  ta.value=t[key]||'';
+  ta.addEventListener('input',()=>{ t[key]=ta.value; markDirty(t); persist(); });
+  const foot=el('div','script-foot');
+  foot.innerHTML='可用：<code>pm.request.headers.get/upsert/remove</code> · <code>pm.globals/environment/variables</code> · <code>CryptoJS.MD5(x).toString()</code> · <code>client.test/assert</code> · <code>console.log</code>';
+  wrap.append(head,ta,foot); return wrap;
 }
 function kvEditor(rows,opts){
   const wrap=el('div','kv');
@@ -1842,6 +1880,14 @@ async function send(){
          * 所以流多长都不会撞「单条 JSON 消息 8 MiB」那道闸。 */
         stream: true,
         streamRequestId: streamId,
+        /* 脚本：正文在 sidecar 的 QuickJS 里执行，UI 不 eval 任何用户代码 */
+        preScript: t.preScript || '',
+        postScript: t.postScript || '',
+        variables: {
+          globals: Object.assign({}, ui.scriptGlobals || {}),
+          environment: envAsVars(),
+          file: Object.assign({}, t.fileVars || {})
+        },
       });
       if (t.stopped || t.sendSeq !== seq) return;
       /* 事件与 RPC 响应是两条路，响应可能先到：等 done 事件（最多 500ms）再定稿，
@@ -1869,6 +1915,25 @@ async function send(){
       };
     }
     if(t.stopped||t.sendSeq!==seq){ if(resp&&resp.blobUrl) URL.revokeObjectURL(resp.blobUrl); return; }  // 在途响应丢弃
+    if(r.script){
+      t.scriptReport=r.script;
+      /* 脚本改过的变量回到 UI：globals 常驻内存，environment 写回 http-client.env.json */
+      const sv=(r.script.post&&r.script.post.vars)||(r.script.pre&&r.script.pre.vars)||null;
+      if(sv){
+        let changed=false;
+        if(sv.globals&&Object.keys(sv.globals).length){ ui.scriptGlobals=Object.assign({},ui.scriptGlobals||{},sv.globals); changed=true; }
+        const env=curEnv();
+        if(env&&sv.environment&&Object.keys(sv.environment).length){
+          Object.keys(sv.environment).forEach(k=>{
+            const row=(env.vars||[]).find(x=>x.k===k);
+            if(row){ row.v=String(sv.environment[k]); row.on=true; }
+            else env.vars.push({id:'ev:'+env.name+':'+k,on:true,k:k,v:String(sv.environment[k])});
+          });
+          changed=true; saveEnvsToFile(); renderEnv();
+        }
+        if(changed) persist();
+      }
+    }
     t.response=resp;
     /* 供 {{请求名.response.body.$.x}} 跨请求引用：按 tab 名记一份，同名以最后一次为准 */
     try{ RESP_CACHE[t.name]={ status:resp.status, headers:resp.headers||{}, text:resp.text||'', parsed:resp.parsed }; }catch(e){}
@@ -2057,7 +2122,7 @@ function renderResponse(){
 function renderRespBody(){
   const t=activeTab(); const r=t.response; if(!r||r.error) return;
   const d=getDrilled(t);
-  const caps={table:d.canTable,object:d.hasJSON,raw:true,preview:d.canPrev,headers:true,history:true};
+  const caps={table:d.canTable,object:d.hasJSON,raw:true,preview:d.canPrev,headers:true,history:true,script:!!(r.script&&(r.script.pre||r.script.post))};
   if(!caps[t.respView]) t.respView=d.hasJSON?'object':(d.canPrev?'preview':'raw');
   $$('#resSubtabs .subtab').forEach(b=>{ const v=b.dataset.rv; b.classList.toggle('active',v===t.respView); b.classList.toggle('disabled',!caps[v]); if(v==='preview') b.style.display=d.canPrev?'':'none'; });
   const isT=t.respView==='table', isO=t.respView==='object', isR=t.respView==='raw';
@@ -2073,7 +2138,25 @@ function renderRespBody(){
   else if(v==='table') pane.appendChild(viewTable(d.data,t));
   else if(v==='preview') pane.appendChild(viewPreview(r));
   else if(v==='history') pane.appendChild(viewHistory(t));
+  else if(v==='script') pane.appendChild(viewScript(t,r));
   else pane.appendChild(viewHeaders(r));
+}
+function viewScript(t,r){
+  const box=el('div','script-report');
+  const parts=[];
+  ['pre','post'].forEach(phase=>{
+    const rep=r.script&&r.script[phase]; if(!rep) return;
+    const title=phase==='pre'?'前置脚本':'后置脚本';
+    if(rep.error) parts.push('<div class="sr-block sr-err"><b>'+title+' 错误</b><pre>'+esc(rep.error)+'</pre></div>');
+    if((rep.logs||[]).length) parts.push('<div class="sr-block"><b>'+title+' 日志</b><pre>'+esc(rep.logs.join('\n'))+'</pre></div>');
+    if((rep.tests||[]).length){
+      const rows=rep.tests.map(x=>'<div class="sr-test '+(x.passed?'ok':'fail')+'">'+(x.passed?'✓':'✕')+' '+esc(x.name||'assert')+'</div>').join('');
+      parts.push('<div class="sr-block"><b>'+title+' 断言</b>'+rows+'</div>');
+    }
+    if(!rep.error&&!(rep.logs||[]).length&&!(rep.tests||[]).length) parts.push('<div class="sr-block"><b>'+title+'</b><div class="sr-empty">无输出</div></div>');
+  });
+  box.innerHTML=parts.join('')||'<div class="prev-none">本次没有执行脚本。</div>';
+  return box;
 }
 
 /* ---- 预览 / Headers ---- */
@@ -2206,7 +2289,7 @@ function openCurlImport(){
 /* ===================== 保存 / 载入 / 分组 ===================== */
 function markDirty(t){ if(!t.dirty){ t.dirty=true; renderTabs(); } }
 function findSaved(id){ for(const g of state.collections){ const r=g.requests.find(x=>x.id===id); if(r) return {g,r}; } return null; }
-function snapshot(t){ return { method:t.method,url:t.url,params:JSON.parse(JSON.stringify(t.params)),headers:JSON.parse(JSON.stringify(t.headers)),bodyType:t.bodyType,body:t.body,formBody:JSON.parse(JSON.stringify(t.formBody)),mpParts:JSON.parse(JSON.stringify(t.mpParts||[])),mpBoundary:t.mpBoundary||'' }; }
+function snapshot(t){ return { method:t.method,url:t.url,params:JSON.parse(JSON.stringify(t.params)),headers:JSON.parse(JSON.stringify(t.headers)),bodyType:t.bodyType,body:t.body,formBody:JSON.parse(JSON.stringify(t.formBody)),mpParts:JSON.parse(JSON.stringify(t.mpParts||[])),mpBoundary:t.mpBoundary||'',preScript:t.preScript||'',postScript:t.postScript||'' }; }
 async function saveCurrent(){
   const t=activeTab();
   if(t.savedId){ const f=findSaved(t.savedId); if(f){
@@ -2329,6 +2412,7 @@ function openSaved(r){
     params:JSON.parse(JSON.stringify(r.params||[blankRow()])),
     headers:JSON.parse(JSON.stringify(r.headers||[blankRow()])),
     bodyType:r.bodyType||'none', body:r.body||'',
+    preScript:scriptBody(r.preScript), postScript:scriptBody(r.postScript),
     formBody:JSON.parse(JSON.stringify(r.formBody||[blankRow()])),
     mpParts:JSON.parse(JSON.stringify(r.mpParts&&r.mpParts.length?r.mpParts:[mpBlank()])),
     mpBoundary:r.mpBoundary||''

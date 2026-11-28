@@ -389,7 +389,7 @@ Sec-WebSocket-Protocol: chat
 | `METHOD URL [HTTP/1.1]`、`Header: Value`、空行后 Body | ✅ |
 | `< ./body.json` 外部文件引用（相对 `.http` 文件目录） | ✅ |
 | `> ./out.json` 响应另存（解析为元数据） | 解析，不自动执行 |
-| `> {% ... %}` 响应脚本、`{% ... %}` 预请求脚本、`client.test(...)` | 解析并保留、给出提示，**不执行** |
+| `> {% ... %}` 响应脚本、`{% ... %}` 预请求脚本、`client.test(...)` | ✅ 在 sidecar 内嵌 QuickJS 中执行（受限 API，见下节） |
 | 跨请求引用 `{{login.response.body.$.token}}`、`{{x.response.headers.X-Token}}` | ✅（全部运行时） |
 | 内置 `{{$guid}}` `{{$timestamp}}` `{{$randomInt}}` `{{$datetimeIso}}` | ✅ |
 | **`multipart/form-data`**：手写 `--boundary` 分段，段内 `< 附件路径` 表示二进制文件（路径可用 `{{变量}}`） | ✅ 按字节拼装，附件原样上传；表单模式可一行一个字段、选「文本 / 文件」，文件走系统对话框只显示文件名 |
@@ -439,7 +439,21 @@ Content-Disposition: form-data; name="audio"; filename="x.wav"
 
 **不想手写分段？Body 切到「文件」**（S8.1）：一行一个字段，第三列选「文本 / 文件」。选「文件」后点右边的格子会弹**系统文件对话框**（macOS 是访达，Windows 是资源管理器），选完只在格子里显示文件名，真正写进 `.http` 的是路径——文件在 `.http` 所在目录（含子目录）下就写相对路径（方便连附件一起提交），出了这个目录才写绝对路径。同一个请求切到「文本」看到的就是这些分段本身：表单和文本是同一段文字的两个视图，改哪边都算数。
 
-脚本不执行的原因：DBX 工作台是 `sandbox="allow-scripts"` 的 iframe，CSP 下 `eval` 不可用；擅自执行第三方脚本也不安全。解析出的脚本文本保存在请求对象里，后续可单独做受限求值器。
+### 前置 / 后置脚本
+
+请求编辑区有「前置脚本 / 后置脚本」两个标签，正文保存在 `.http` 文件里：前置写成 `{% ... %}`（请求行之前），后置写成 `> {% ... %}`（Body 之后）。脚本**不在 UI iframe 里执行**——那里 CSP 禁了 `eval`；而是随 `http/request` 交给 sidecar 内嵌的 QuickJS 运行，只给受限 API。
+
+| API | 说明 |
+|---|---|
+| `pm.request.url` / `.body` / `.method` | 读；前置脚本里 `url` / `body` 可赋值改写 |
+| `pm.request.headers.get(name)` / `.upsert(name, value)` / `.remove(name)` | 大小写不敏感；前置脚本生效 |
+| `pm.globals.get/set`、`pm.environment.get/set`、`pm.variables.get/set` | 环境变量写回 `http-client.env.json`，globals 存在插件状态里 |
+| `pm.response.code` / `.status` / `.text` / `.json()` | 仅后置脚本可用 |
+| `CryptoJS.MD5(x).toString()` / `SHA1` / `SHA256` / `HmacMD5` / `HmacSHA256` | 常用签名；另有 `CryptoJS.enc.Hex/Base64` |
+| `client.test(name, fn)` / `client.assert(cond, msg)` | 断言，结果在响应区「脚本」标签 |
+| `console.log(...)` | 日志同样在「脚本」标签 |
+
+**不支持**：`require` / `fetch` / 文件与进程访问、`client.global`、异步 Promise。脚本抛错只记录错误，不阻断请求。SSE 流式响应不跑后置脚本（正文是边收边推的，没有完整 body 可交给脚本）。
 
 ## 架构
 

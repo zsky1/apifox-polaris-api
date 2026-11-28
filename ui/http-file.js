@@ -10,11 +10,11 @@
  *   请求行 METHOD URL [HTTP/1.1]、Header: Value、空行后 Body
  *   < ./body.json 整包 body 来自文件、> ./out.json 响应另存
  *   multipart/form-data：直接写 --boundary 分段，段内 `< 附件路径` 表示该段为二进制文件
- *   > {% ... %} 响应脚本、{% ... %} 预请求脚本、client.test 断言（解析并保留，暂不执行）
+ *   > {% ... %} 响应脚本、{% ... %} 预请求脚本、client.test 断言（解析并在 sidecar 中执行）
  *   跨请求引用 {{login.response.body.$.token}} / {{login.response.headers.x-token}}
  *   内置动态变量 {{$guid}} {{$timestamp}} {{$randomInt}} {{$datetimeIso}}
  *
- * 明确不支持：脚本实际执行、client.global、multipart 的 `<>` 简写、GraphQL 专用块、
+ * 明确不支持：client.global、multipart 的 `<>` 简写、GraphQL 专用块、
  * WebSocket / gRPC 请求、>< 比较断言。解析时给出 warnings，不静默丢弃。
  */
 (function () {
@@ -332,9 +332,8 @@
         else if (cur.body) cur.bodyType = 'text';
         else cur.bodyType = 'none';
       }
-      if (cur.tests) warnings.push('请求「' + cur.name + '」含 ' + cur.tests + ' 个 client.test 断言，v0.3.0 仅解析不执行');
-      if (cur.preScript) warnings.push('请求「' + cur.name + '」含预请求脚本，v0.3.0 仅解析不执行');
-      if (cur.postScript) warnings.push('请求「' + cur.name + '」含响应脚本，v0.3.0 仅解析不执行');
+      if (cur.preScript) warnings.push('请求「' + cur.name + '」含预请求脚本，发送前会在 sidecar 内执行');
+      if (cur.postScript) warnings.push('请求「' + cur.name + '」含响应脚本，收到响应后会在 sidecar 内执行');
       cur.raw = (cur.rawLines || []).join('\n');
       delete cur.rawLines;
       requests.push(cur);

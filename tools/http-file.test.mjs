@@ -67,7 +67,7 @@ ok('跨请求引用保留在 URL', () => {
 });
 ok('< 文件引用', () => assert.equal(parsed.requests[2].bodyFromFile, './payload.json'));
 ok('未支持语法给出 warnings', () => {
-  assert.ok(parsed.warnings.some(w => /仅解析不执行/.test(w)));
+  assert.ok(parsed.warnings.some(w => /sidecar 内执行/.test(w)));
 });
 
 const ctx = {

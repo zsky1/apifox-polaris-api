@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod apifox;
+mod script;
 
 use dbx_plugin_sdk::{PluginEmitter, PluginError, PluginHandler, PluginMetadata, PluginServer, RequestContext};
 use serde_json::{json, Value};
@@ -1013,6 +1014,34 @@ fn handle_request(params: Value, emitter: &PluginEmitter) -> Result<Value, Plugi
         }
     }
 
+    /* 前置脚本：在 reqwest 真正组装请求之前跑，脚本可改 url / headers / body。
+     * 变量池由 UI 传进来（global / environment / file），脚本改过的变量随响应回传。 */
+    let pre_script = params.get("preScript").and_then(Value::as_str).unwrap_or("");
+    let post_script = params.get("postScript").and_then(Value::as_str).unwrap_or("");
+    let mut svars = script::ScriptVars::from_json(params.get("variables").unwrap_or(&json!({})));
+    let mut method_owned = method.clone();
+    let mut url_owned = url.to_string();
+    let mut body_owned = body.to_string();
+    let mut pre_report: Option<Value> = None;
+    if !pre_script.trim().is_empty() {
+        let req_in = script::ScriptRequest {
+            method: method_owned.clone(),
+            url: url_owned.clone(),
+            headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            body: body_owned.clone(),
+        };
+        let (req_out, report) = script::run_pre(pre_script, req_in, svars);
+        pre_report = Some(report.to_json());
+        svars = report.vars;
+        headers.clear();
+        for (k, v) in req_out.headers {
+            headers.insert(k, v);
+        }
+        method_owned = req_out.method;
+        url_owned = req_out.url;
+        body_owned = req_out.body;
+    }
+
     /* SSE（text/event-stream）是长连接：照普通请求读会一直挂到整体超时。
      * 这里认出「Accept 含 text/event-stream」，用单独的 client + 较短的 sseMs，
      * 到点主动收尾，把已经推过来的 data 行原样返回，并标记 sseTruncated。 */
@@ -1040,20 +1069,20 @@ fn handle_request(params: Value, emitter: &PluginEmitter) -> Result<Value, Plugi
         .build()
         .map_err(|e| PluginError::new(-32000, format!("client build: {e}")))?;
 
-    let m = parse_method(&method)?;
-    let mut req = client.request(m, url);
+    let m = parse_method(&method_owned)?;
+    let mut req = client.request(m, &url_owned);
     for (k, v) in &headers {
         req = req.header(k.as_str(), v.as_str());
     }
     // body
-    if !["GET", "HEAD"].contains(&method.as_str()) {
+    if !["GET", "HEAD"].contains(&method_owned.as_str()) {
         let has_ct = headers.keys().any(|k| k.eq_ignore_ascii_case("content-type"));
         if let Some(bytes) = raw_body {
             if !bytes.is_empty() {
                 req = req.body(bytes);
             }
-        } else if !body.is_empty() {
-            req = req.body(body.to_string());
+        } else if !body_owned.is_empty() {
+            req = req.body(body_owned.to_string());
             // 若未声明 Content-Type 且为 json/form，自动补
             if !has_ct {
                 match body_type {
@@ -1262,7 +1291,7 @@ fn handle_request(params: Value, emitter: &PluginEmitter) -> Result<Value, Plugi
         (text, false)
     };
 
-    Ok(json!({
+    let response_json = json!({
         "status": status,
         "statusText": status_text,
         "ok": ok,
@@ -1279,6 +1308,31 @@ fn handle_request(params: Value, emitter: &PluginEmitter) -> Result<Value, Plugi
         /* S6.1：UI 点过停止 → true，body 只带已经收到的部分；truncated 表示「没读完」。 */
         "cancelled": cancelled,
         "truncated": if is_sse { !sse_ended } else { cancelled || read_error.is_some() },
+    });
+    let post_report = if post_script.trim().is_empty() {
+        None
+    } else {
+        Some(script::run_post(post_script, &response_json, svars).to_json())
+    };
+    Ok(json!({
+        "status": response_json["status"],
+        "statusText": response_json["statusText"],
+        "ok": response_json["ok"],
+        "contentType": response_json["contentType"],
+        "headers": response_json["headers"],
+        "body": response_json["body"],
+        "isBase64": response_json["isBase64"],
+        "size": response_json["size"],
+        "timeMs": response_json["timeMs"],
+        "sse": response_json["sse"],
+        "sseTruncated": response_json["sseTruncated"],
+        "streamed": false,
+        "cancelled": response_json["cancelled"],
+        "truncated": response_json["truncated"],
+        "script": {
+            "pre": pre_report,
+            "post": post_report,
+        },
     }))
 }
 
