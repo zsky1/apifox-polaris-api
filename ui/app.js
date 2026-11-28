@@ -1327,12 +1327,12 @@ function scriptEditor(t,which){
     : '<b>后置脚本</b><span>收到响应后执行 · 可读 pm.response、断言、设置变量</span>';
   const ta=el('textarea','script-code'); ta.spellcheck=false;
   ta.placeholder=which==='preScript'
-    ? 'var ts = String(Date.now());\npm.request.headers.upsert("timestamp", ts);'
-    : 'client.test("状态码 200", function(){ if(pm.response.code!==200) throw new Error("bad"); });';
+    ? 'var body = pm.request.body.raw;\nvar sign = CryptoJS.MD5(pm.request.headers.get("token") + body).toString();\npm.request.headers.upsert({ key: "sign", value: sign });'
+    : 'pm.test("状态码 200", function(){ pm.expect(pm.response.code).to.equal(200); });';
   ta.value=t[key]||'';
   ta.addEventListener('input',()=>{ t[key]=ta.value; markDirty(t); persist(); });
   const foot=el('div','script-foot');
-  foot.innerHTML='可用：<code>pm.request.headers.get/upsert/remove</code> · <code>pm.globals/environment/variables</code> · <code>CryptoJS.MD5(x).toString()</code> · <code>client.test/assert</code> · <code>console.log</code>';
+  foot.innerHTML='可用：<code>pm.request.body.raw</code> · <code>pm.request.headers.get/upsert/add/remove/toObject</code> · <code>pm.globals/environment/variables</code> · <code>CryptoJS.MD5/SHA256/HmacSHA256(x).toString()</code> · <code>require("crypto-js")</code> · <code>pm.test / pm.expect(...).to.equal(...)</code> · <code>client.test/assert</code> · <code>console.log</code>';
   wrap.append(head,ta,foot); return wrap;
 }
 function kvEditor(rows,opts){
@@ -2147,7 +2147,7 @@ function viewScript(t,r){
   ['pre','post'].forEach(phase=>{
     const rep=r.script&&r.script[phase]; if(!rep) return;
     const title=phase==='pre'?'前置脚本':'后置脚本';
-    if(rep.error) parts.push('<div class="sr-block sr-err"><b>'+title+' 错误</b><pre>'+esc(rep.error)+'</pre></div>');
+    if(rep.error) parts.push('<div class="sr-block sr-err"><b>'+title+' 错误</b><pre>'+esc(rep.error)+'</pre>'+(phase==='pre'?'<div class="sr-empty" style="margin-top:6px">脚本中断，后续语句没有执行；请求已按脚本执行前的原始内容发出。</div>':'')+'</div>');
     if((rep.logs||[]).length) parts.push('<div class="sr-block"><b>'+title+' 日志</b><pre>'+esc(rep.logs.join('\n'))+'</pre></div>');
     if((rep.tests||[]).length){
       const rows=rep.tests.map(x=>'<div class="sr-test '+(x.passed?'ok':'fail')+'">'+(x.passed?'✓':'✕')+' '+esc(x.name||'assert')+'</div>').join('');

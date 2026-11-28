@@ -3,7 +3,7 @@
   "manifest_version": 1,
   "id": "com.zsky1.apifox",
   "name": "apifox-polaris-api",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "publisher": "zsky1",
   "description": "Apifox 只读拉取版 API 请求客户端（Rust sidecar）：本插件是基于上游 fork 二次开发（见 NOTICE 署名），在其本地 .http 编辑能力之上，新增从 Apifox 只读拉取接口树与环境到本地（不回写 Apifox）。保留 .http 原位源码编辑、多 tab、环境变量、cURL 导入导出、multipart、SSE / WebSocket。请求经 sidecar（reqwest）发送，无 CORS / 混合内容 / 禁发头限制，等效 cURL。",
   "icon": "assets/plugin.svg",
