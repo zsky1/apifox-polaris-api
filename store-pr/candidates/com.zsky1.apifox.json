@@ -34,32 +34,32 @@
     {
       "target": "darwin-arm64",
       "url": "https://github.com/zsky1/apifox-polaris-api/releases/download/v1.1.3/com.zsky1.apifox-1.1.3-darwin-arm64.dbxp",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "7b8eb22aa625dd7eb0c029f983618ecde4018dfd10c9bcb13cc14577fa4b7595",
+      "size": 2404554
     },
     {
       "target": "darwin-x64",
       "url": "https://github.com/zsky1/apifox-polaris-api/releases/download/v1.1.3/com.zsky1.apifox-1.1.3-darwin-x64.dbxp",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "a9f5f132567f48ae30b8a8427e6e49f7a407027b268fb93596ede3809dd2bd15",
+      "size": 2564610
     },
     {
       "target": "linux-arm64",
       "url": "https://github.com/zsky1/apifox-polaris-api/releases/download/v1.1.3/com.zsky1.apifox-1.1.3-linux-arm64.dbxp",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "1032ec9e6e9e22a3baa2d2ac263838e0d9c44d275dae4713eb740f8a3d5e2105",
+      "size": 2577914
     },
     {
       "target": "linux-x64",
       "url": "https://github.com/zsky1/apifox-polaris-api/releases/download/v1.1.3/com.zsky1.apifox-1.1.3-linux-x64.dbxp",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "61c59bd2de92d795c235a7acb28ffca50a51017ba344dfdf7347d427dc66b510",
+      "size": 2693351
     },
     {
       "target": "windows-x64",
       "url": "https://github.com/zsky1/apifox-polaris-api/releases/download/v1.1.3/com.zsky1.apifox-1.1.3-windows-x64.dbxp",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "size": 0
+      "sha256": "e510f1aafdfb6bf5a562ba57feebee61e23fc02f6b52a053d8fe8099c124afe8",
+      "size": 2648139
     }
   ]
 }
