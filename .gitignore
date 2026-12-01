@@ -9,3 +9,7 @@ node_modules/
 
 # 插件运行时/自动化留下的本地状态，不进仓库
 .workbuddy/
+
+# 发版过程中从 Release 下载/生成的中间产物
+release-candidates.json
+.dbx-pr-tmp/

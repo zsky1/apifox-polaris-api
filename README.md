@@ -446,7 +446,7 @@ Content-Disposition: form-data; name="audio"; filename="x.wav"
 | API | 说明 |
 |---|---|
 | `pm.request.url` / `.body` / `.method` | 读；前置脚本里 `url` / `body` 可赋值改写 |
-| `pm.request.headers.get(name)` / `.upsert(name, value)` / `.remove(name)` | 大小写不敏感；前置脚本生效 |
+| `pm.request.body.raw` | 正文原文（`var body = pm.request.body.raw` 与 Apifox 写法一致）|| `pm.request.headers.get(name)` / `.upsert(name, value)` / `.remove(name)` | 大小写不敏感；前置脚本生效 |
 | `pm.globals.get/set`、`pm.environment.get/set`、`pm.variables.get/set` | 环境变量写回 `http-client.env.json`，globals 存在插件状态里 |
 | `pm.response.code` / `.status` / `.text` / `.json()` | 仅后置脚本可用 |
 | `CryptoJS.MD5(x).toString()` / `SHA1` / `SHA256` / `HmacMD5` / `HmacSHA256` | 常用签名；另有 `CryptoJS.enc.Hex/Base64` |
@@ -454,6 +454,9 @@ Content-Disposition: form-data; name="audio"; filename="x.wav"
 | `console.log(...)` | 日志同样在「脚本」标签 |
 
 **不支持**：`require` / `fetch` / 文件与进程访问、`client.global`、异步 Promise。脚本抛错只记录错误，不阻断请求。SSE 流式响应不跑后置脚本（正文是边收边推的，没有完整 body 可交给脚本）。
+| `require('crypto-js')` | 兼容写法，直接返回 `CryptoJS`（其余模块名会明确报错）|
+
+**1.1.3 修正**：脚本本身一直跑得没问题，被卡住的是 UI 收尾——`const r = await DBX.invoke(...)` 是内层块的块级变量，出块后的 `if(r.script)` 会抛 `ReferenceError: r is not defined`，于是请求明明已经发出去了，界面却显示「请求失败：r is not defined」并把结果丢掉。现在脚本报告改为块外的 `scriptReport` 承接，`tools/send-path.test.mjs` 会把 `send()` 真跑一遍守住这条（拿 `git show HEAD:ui/app.js` 出来跑，能原样复现旧报错）。
 
 ## 架构
 
@@ -490,6 +493,9 @@ sidecar 新增方法：`http/defaultDirs`、`http/listFiles`、`http/readFile`�
 ```bash
 # 解析器自测（不需要 DBX / Rust）
 node tools/http-file.test.mjs
+
+# 发送链路回归：把 send() 抽出来在 node:vm 里真跑一遍（脚本报告 / 作用域）
+node tools/send-path.test.mjs
 
 # 示例 .http 自测：8 节全解析、multipart 分段、README 里贴的那份是否同步
 node tools/sample.test.mjs

@@ -3,9 +3,9 @@
   "manifest_version": 1,
   "id": "com.zsky1.apifox",
   "name": "apifox-polaris-api",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "publisher": "zsky1",
-  "description": "Apifox 只读拉取版 API 请求客户端（Rust sidecar）：本插件是基于上游 fork 二次开发（见 NOTICE 署名），在其本地 .http 编辑能力之上，新增从 Apifox 只读拉取接口树与环境到本地（不回写 Apifox）。保留 .http 原位源码编辑、多 tab、环境变量、cURL 导入导出、multipart、SSE / WebSocket。请求经 sidecar（reqwest）发送，无 CORS / 混合内容 / 禁发头限制，等效 cURL。",
+  "description": "Apifox 只读拉取版 API 请求客户端（Rust sidecar）：本插件是基于上游 fork 二次开发（见 NOTICE 署名），在其本地 .http 编辑能力之上，新增从 Apifox 只读拉取接口树与环境到本地（不回写 Apifox）。保留 .http 原位源码编辑、多 tab、环境变量、cURL 导入导出、multipart、SSE / WebSocket。请求经 sidecar（reqwest）发送，无 CORS / 混合内容 / 禁发头限制，等效 cURL。 新增前置/后置脚本（Apifox 写法：pm.request / pm.response / CryptoJS / pm.test），在 sidecar 内嵌 QuickJS 中执行，UI 不 eval 用户代码。",
   "icon": "assets/plugin.svg",
   "permissions": [
     "host.storage",
@@ -36,7 +36,7 @@
   "localizations": {
     "zh-CN": {
       "name": "apifox-polaris-api",
-      "description": "Apifox 只读拉取版 API 请求客户端：本地 .http 源码编辑、一点即发，支持从 Apifox 只读拉取接口树与环境到本地，不回写。",
+      "description": "Apifox 只读拉取版 API 请求客户端：本地 .http 源码编辑、一点即发，支持从 Apifox 只读拉取接口树与环境到本地，不回写；新增前置/后置脚本（Apifox 写法：pm.request / pm.response / CryptoJS / pm.test），在 sidecar 内嵌 QuickJS 中执行。",
       "contributions": {
         "com.zsky1.apifox.workbench": {
           "label": "apifox-polaris-api",

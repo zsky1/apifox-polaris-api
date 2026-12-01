@@ -1862,6 +1862,10 @@ async function send(){
   t.abortCtl=abortCtl;
   try{
     let resp;
+    /* 脚本报告必须在块外可见：r 是块内的 const，出了块就是 ReferenceError
+     * （1.1.1/1.1.2 的「请求失败：r is not defined」就是这么来的 —— 请求其实
+     * 已经发出去了，结果却在收尾时被自己的作用域错误吞掉）。 */
+    let scriptReport = null;
     {
       // sidecar 模式：经 dbxPlugin.invoke('http/request') 调本插件原生 backend 发送。
       // 原生进程用 reqwest 发请求，无 CORS/混合内容/禁发头限制，等效 cURL。
@@ -1890,6 +1894,8 @@ async function send(){
         },
       });
       if (t.stopped || t.sendSeq !== seq) return;
+      /* 块内先把脚本报告捞出来，块外用 scriptReport（不要再碰 r） */
+      scriptReport = r.script || null;
       /* 事件与 RPC 响应是两条路，响应可能先到：等 done 事件（最多 500ms）再定稿，
        * 否则会少最后几块。收不到就按已收到的画，不卡住界面。 */
       if (r.streamed) {
@@ -1915,10 +1921,10 @@ async function send(){
       };
     }
     if(t.stopped||t.sendSeq!==seq){ if(resp&&resp.blobUrl) URL.revokeObjectURL(resp.blobUrl); return; }  // 在途响应丢弃
-    if(r.script){
-      t.scriptReport=r.script;
+    if(scriptReport){
+      t.scriptReport=scriptReport;
       /* 脚本改过的变量回到 UI：globals 常驻内存，environment 写回 http-client.env.json */
-      const sv=(r.script.post&&r.script.post.vars)||(r.script.pre&&r.script.pre.vars)||null;
+      const sv=(scriptReport.post&&scriptReport.post.vars)||(scriptReport.pre&&scriptReport.pre.vars)||null;
       if(sv){
         let changed=false;
         if(sv.globals&&Object.keys(sv.globals).length){ ui.scriptGlobals=Object.assign({},ui.scriptGlobals||{},sv.globals); changed=true; }

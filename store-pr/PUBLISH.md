@@ -1,5 +1,59 @@
 # apifox-polaris-api 上架 DBX Store 操作手册
 
+## 本次：1.1.3 增量发布（1.1.0 已签名上架，PR #602 已合并）
+
+改动只有一处新能力（前置/后置脚本）与一处 bug 修复，**权限没变**（仍是 `host.storage` + `host.events`），
+商店登记 `automation/plugin-sources.json` 里已有 `zsky1/apifox-polaris-api` 且 `autoUpdate: true`。
+
+```bash
+cd C:/Users/654143/WorkBuddy/2026-11-25-16-15-18/apifox
+node tools/all.mjs            # 17/17
+node tools/verify.mjs         # 71 checks
+node tools/store-meta.mjs     # HEAD 一致
+node tools/pack-dbxp.mjs      # 本地自测包（dist/，不进仓库）
+
+git add -A
+git commit -m "feat(script): 前置/后置脚本 + 修复 r is not defined；1.1.3"
+git push origin main
+
+git tag -a v1.1.3 -m "v1.1.3 — 前置/后置脚本"
+git push origin v1.1.3
+```
+
+然后在 GitHub 建 Release（tag 选 `v1.1.3`，**发布**而不是草稿）——`plugin-release.yml` 由
+`release: published` 触发：先 `store-meta --tag v1.1.3` 校验 tag 上的文案，再用官方 reusable
+workflow 构建 5 个平台并把 `.dbxp` + `release-candidates.json` 传进同一个 Release。
+
+CI 跑绿后回填真哈希：
+
+```bash
+# 下载 Release 里的 release-candidates.json 到仓库根
+node tools/fill-candidate-from-release.mjs v1.1.3
+node tools/store-meta.mjs && node tools/verify.mjs
+git add store-pr/candidates/com.zsky1.apifox.json
+git commit -m "chore(store): 回填 v1.1.3 候选包 sha256 与 size"
+git push
+```
+
+> tag 上的候选清单里 `sha256` 是零占位（5 个平台都一样），真实值只能等 CI 出包后回填到 `main`；
+> 1.1.0 时也是这么做的，签名看的是 `main` 上 PR 里的那份。
+
+最后提 PR 到 `t8y2/dbx-store`：
+
+1. `zsky1/dbx-store` fork 从 `main` 拉分支 `submit/com.zsky1.apifox-1.1.3`；
+2. 只改一个文件：`candidates/com.zsky1.apifox.json` = 回填后的那份（`plugins/`、`catalog/`
+   **不要**手改，签名工作流负责写）；
+3. PR 标题 `Add com.zsky1.apifox@1.1.3 (pre/post scripts)`，描述用本目录 `PR_BODY.md`；
+4. CI 会红并显示 `open candidate(s) awaiting DBX Store signing` —— 故意如此，等维护者
+   审完在 PR 里评论 `/sign`，签名回执、`plugins/` 与 `catalog/` 由工作流写回，转绿后合并。
+
+也可以等自动同步：Release 发布后 `autoUpdate: true` 的机器人会自己开 PR。两种都行，
+先到的那条为准；如果机器人已经开了 PR，就不用再手开。
+
+---
+
+以下为 1.1.0 首次上架时的完整流程（历史存档）。
+
 插件已改名并改造完成。商店身份：`com.zsky1.apifox` / `zsky1` / `1.1.0`（ID 前缀、发布者、GitHub 账号三者一致，避免身份审核歧义）。
 源码仓库：`https://github.com/zsky1/apifox-polaris-api`（已创建为空仓库）。
 

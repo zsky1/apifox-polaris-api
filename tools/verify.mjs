@@ -7,9 +7,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const VERSION = '1.1.2';
+const VERSION = '1.1.3';
 let pass = 0;
 function ok(name, fn) { fn(); pass++; console.log('  ok  ' + name); }
 function read(p) { return fs.readFileSync(path.join(root, p), 'utf8'); }
@@ -211,6 +212,28 @@ ok('前置/后置脚本：UI 编辑、sidecar 执行、结果面板就位', () =
   ['data-rt="preScript"', 'data-rt="postScript"', 'data-rv="script"'].forEach(k => assert(html.includes(k), '缺少 ' + k));
   ['scriptBlock', 'scriptBody', 'preScript:', 'postScript:', 'viewScript'].forEach(k => assert(app.includes(k), '缺少 ' + k));
   ['pm.request.headers.upsert', 'pm.globals', 'CryptoJS', 'client.test', 'run_pre', 'run_post'].forEach(k => assert(rs.includes(k), '缺少 ' + k));
+
+  /* 1.1.3 回归闸：send() 里 `const r = await DBX.invoke(...)` 是内层块（`{ ... }`）的
+     块级变量，出块再引用就是 ReferenceError —— 1.1.1/1.1.2 的
+     「请求失败：r is not defined」正是这个作用域错误：请求其实已经发出去了
+     （所以有耗时、有 URL），结果却被自己的收尾代码丢掉。
+     以后要么用块外的 scriptReport，要么把处理代码留在块内，别再动 r。 */
+  const tailFrom = app.indexOf("if(t.stopped||t.sendSeq!==seq){ if(resp&&resp.blobUrl)");
+  assert(tailFrom > 0, 'send() 收尾段的锚点不见了，回归闸需要同步');
+  const tailEnd = app.indexOf('}catch(err){', tailFrom);
+  assert(tailEnd > tailFrom, 'send() 的 catch 锚点不见了，回归闸需要同步');
+  const tail = app.slice(tailFrom, tailEnd);
+  assert(!/(^|[^.\w$])r\./.test(tail), 'send() 收尾段又引用了块级变量 r → ReferenceError: r is not defined');
+  assert(!/\(r\.script\)/.test(tail), 'send() 收尾段不得再用 r.script');
+  assert(tail.includes('scriptReport'), 'send() 收尾段应使用块外的 scriptReport');
+});
+
+ok('send() 真跑一遍：请求成功、脚本报告回传，不再「请求失败：r is not defined」', () => {
+  /* 静态断言挡不住所有写法，所以把 send() 抽出来在 node:vm 里跑一次真流程
+     （见 tools/send-path.test.mjs）。旧版 app.js 在这条测试里会原样复现
+     用户的报错文案，可以直接拿 git show HEAD:ui/app.js 出来对照。 */
+  const out = execFileSync(process.execPath, [path.join(root, 'tools', 'send-path.test.mjs')], { encoding: 'utf8' });
+  assert(/结果：通过/.test(out), 'send-path 测试未通过：' + out);
 });
 
 ok('v0.4.0：打开（系统对话框）/ 拖入 / 可反复保存 就位', () => {
