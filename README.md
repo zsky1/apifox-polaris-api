@@ -465,8 +465,10 @@ apifox/
 ├── manifest.json          # DBX manifest v1，含 backend + ui entrypoint
 ├── dbx-plugin.toml        # 打包配置（Rust backend）
 ├── backend/               # Rust sidecar：stdio-jsonl 协议
-│   ├── Cargo.toml         # dbx-plugin-sdk + reqwest(rustls-tls-native-roots) + base64
-│   └── src/main.rs        # http/request + 文件读写 / 结果仓库方法
+│   ├── Cargo.toml         # dbx-plugin-sdk + reqwest(rustls-tls-native-roots) + rquickjs
+│   ├── src/main.rs        # http/request + 文件读写 / 结果仓库方法
+│   ├── src/script.rs      # 前置/后置脚本：内嵌 QuickJS + pm.* / CryptoJS 兼容层
+│   └── vendor/rquickjs-sys/  # 上游 0.15.0 只读副本 + 一处 Windows 构建补丁（见 VENDOR.md）
 ├── ui/                    # 沙箱 UI（无网络，经 dbxPlugin.invoke 调 sidecar）
 │   ├── index.html         # SPA 骨架
 │   ├── app.css            # .pa-root 作用域 + DBX 双主题
