@@ -24,6 +24,7 @@ const files = [
   'tools/sample.test.mjs',
   'tools/cancel.test.mjs',
   'tools/apifox-front.test.mjs',
+  'tools/drop-target.test.mjs',
 ];
 
 let failed = 0;

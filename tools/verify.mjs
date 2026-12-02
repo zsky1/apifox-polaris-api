@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const VERSION = '1.1.3';
+const VERSION = '1.1.4';
 let pass = 0;
 function ok(name, fn) { fn(); pass++; console.log('  ok  ' + name); }
 function read(p) { return fs.readFileSync(path.join(root, p), 'utf8'); }
@@ -168,13 +168,46 @@ ok('dbx-plugin.toml 的 include 覆盖新文件所在目录', () => {
 
 ok('侧边栏：请求可重命名、可拖拽跨分组移动', () => {
   const s = read('ui/app.js');
-  ['renameSaved', 'moveSaved', 'nextSavedId', 'dragRid'].forEach(k => assert(s.includes(k), '缺少 ' + k));
+  ['renameSaved', 'moveSaved', 'dragRid'].forEach(k => assert(s.includes(k), '缺少 ' + k));
   assert(s.includes("'rx rr'"), '缺少请求重命名按钮 .rr');
-  /* 文件真源（v0.9.0）下跨文件搬段会丢注释，暂停拖拽；实现与样式都还在 */
-  assert(/item\.draggable\s*=\s*(true|!DOCS\.enabled)/.test(s), '请求项必须可拖拽');
+  /* 沙箱 iframe 里原生 HTML5 drag 不触发，改用 pointer 事件；保留这条闸确保拖拽入口还在 */
+  assert(s.includes("addEventListener('pointerdown',e=>startReqDrag"), '请求项必须可拖拽（pointer）');
+  assert(/function startReqDrag/.test(s) && /function onReqDragMove/.test(s) && /function onReqDragEnd/.test(s), 'pointer 拖拽三件套缺失');
+  assert(s.includes('elementFromPoint'), 'pointer 落点需靠 elementFromPoint 反查');
   assert(s.includes("'drop-before'") && s.includes("'drop-after'"), '缺少插入位置高亮');
   assert(s.includes("'dragging'"), '缺少拖动中样式');
   assert(s.includes('moveSaved(rid,g.id,null)'), '分组头/空白区需支持追加投放');
+  /* 落点必须认领「文件 / 文件夹的主体区域」，只认标题行时拖到文件夹空白会掉到根目录。
+   * 规则在 ui/drop-target.js，有 tools/drop-target.test.mjs 兜着。 */
+  assert(/function resolveReqDrop/.test(s), '缺少落点归并入口 resolveReqDrop');
+  assert(s.includes('POLARIS_DROP'), 'app.js 应委托给 drop-target.js 解析落点');
+  const drop = read('ui/drop-target.js');
+  assert(/closest\('\.folder'\)/.test(drop), '落点需覆盖文件夹主体，否则拖不到别的文件夹');
+  assert(/closest\('\.group'\)/.test(drop), '落点需覆盖文件主体（含空分组）');
+  assert(read('ui/index.html').includes('drop-target.js'), 'index.html 必须加载 drop-target.js');
+  /* 拖到某条接口的下半区 = 插到它下一条之前，不能当成追加末尾。
+   * 之前 after 分支直接传 null，导致同文件夹内拖到中间也被扔到最末尾。 */
+  assert(/insertBeforeId/.test(drop), 'drop-target.js 需提供 insertBeforeId（after → 下一条之前）');
+  assert(/insertBeforeId\(ids,overRid,after\)/.test(s), 'app.js 的 after 落点需走 insertBeforeId，不能直接传 null');
+  assert(!/const beforeRid=after\?null:/.test(s), 'after 落点不得直接退化成追加末尾');
+  /* 松手时必须先重算高亮再读「上半区/下半区」。反了就会先 clearDropMarks() 把 class 抹掉，
+   * after 恒为 false → 不管拖到目标上方还是下方都按「插到目标之前」，位置永远差一行。 */
+  const end = s.slice(s.indexOf('function onReqDragEnd'), s.indexOf('async function ensureFolderFile'));
+  assert(end.length > 200, '未找到 onReqDragEnd');
+  const iRef = end.indexOf('refreshDropMarksAt(e.clientX');
+  const iClr = end.indexOf('\n  clearDropMarks();');
+  const iAfter = end.indexOf('const afterAt');
+  assert(iRef > -1 && iClr > -1 && iRef < iClr, 'onReqDragEnd 必须先重算高亮、后清标记');
+  assert(iAfter > -1 && iAfter < iClr, 'after/before 判定要在清标记之前读出来');
+  /* 长列表（Apifox-未分类.http 有 70+ 段）必须能在拖到边缘时自动滚动，否则够不到远处的落点 */
+  assert(/function dragAutoScroll/.test(s) && s.includes('cancelAnimationFrame'), '缺少拖拽边缘自动滚动');
+  /* 空文件夹也要能当目标：没有 .http 时当场建一个 */
+  assert(/function ensureFolderFile/.test(s), '缺少 ensureFolderFile（空文件夹落点）');
+  assert(/ensureFolderFile[\s\S]{0,900}createCollection/.test(s), '空文件夹需自动建 .http 再搬');
+  /* 单文件文件夹隐藏文件层：否则自动建的 .http 与文件夹同名，看起来像多出一个文件夹 */
+  assert(/const singleG=/.test(s), '缺少单文件文件夹判定 singleG');
+  assert(/renderFileGroup\(singleG,q,stat,\{hideHead:true\}\)/.test(s), '单文件文件夹需隐藏文件标题行');
+  assert(/function renderFileGroup\(g,q,stat,opts\)/.test(s), 'renderFileGroup 需支持 hideHead 选项');
 });
 
 ok('保存弹窗：内联新建分组（不再嵌套模态）+ 名称 trim', () => {
@@ -288,13 +321,27 @@ ok('S2.5d：归位与排序只改映射，请求级拖拽走整段搬移', () =>
   /* 拖拽手柄只给文件头：请求行自己有 draggable，套在一起会互相抢 */
   assert(/bindFileDrag[\s\S]{0,300}group-head/.test(app), '文件拖拽手柄应是 .group-head');
   assert(!/item\.draggable\s*=\s*!DOCS\.enabled/.test(app), '请求行不应再按 DOCS.enabled 关掉拖拽');
-  /* 请求级：同一文件内整段搬移，跨文件仍拒绝 */
+  /* 请求级：同一文件内整段调序；跨文件（含跨文件夹）整段搬移 */
   assert(app.includes('function moveRequestInFile'), '缺少 moveRequestInFile()');
   assert(/moveRequestInFile[\s\S]{0,900}moveSegment/.test(app), '同文件调序需走 store.moveSegment');
+  assert(/cross[\s\S]{0,500}moveSegmentToFile/.test(app), '跨文件搬移需走 store.moveSegmentToFile');
+  /* 墓碑方向：搬出 Apifox 文件才打；搬回去必须清，否则下次拉取整份重写会抹掉接口 */
+  assert(/isPulledFile/.test(app), '缺少 isPulledFile()');
+  assert(/isPulledFile\(dst\.path\)[\s\S]{0,160}clearMovedOut/.test(app), '搬回 Apifox 文件需清墓碑');
+  assert(/isPulledFile\(src\.g\.path\)[\s\S]{0,160}markMovedOut/.test(app), '搬出 Apifox 文件才打墓碑');
+  assert(app.includes('folderFileOptions'), '重命名弹窗缺少目标文件夹/文件选项');
+  /* 空文件夹在「文件」维度上不存在，必须单列一条 folder:// 选项，否则用户会觉得文件夹"消失"了 */
+  assert(app.includes("FOLDER_OPT='folder://'") || /FOLDER_OPT\s*=\s*'folder:\/\/'/.test(app), '空文件夹需作为选项出现');
+  assert(/folderFileOptions[\s\S]{0,1400}FOLDER_OPT/.test(app), '文件夹选项需落到下拉里');
+  assert(app.includes('askForm'), '弹窗需支持多字段表单');
+  assert(read('ui/dialogs.js').includes('askForm'), '弹窗组件需实现 askForm');
   assert(/跨文件/.test(app), '跨文件搬段要给出明确提示');
   assert(st.includes('function moveSegmentText'), '缺少 moveSegmentText()');
   assert(/moveSegmentText[\s\S]{0,1200}prefix/.test(st), '整段搬移必须保留文件头（prefix）');
+  assert(st.includes('function moveSegmentAcrossTexts'), '缺少跨文件搬段纯函数');
   assert(/moveSegment:\s*async function/.test(st), 'store 需暴露 moveSegment');
+  assert(/moveSegmentToFile:\s*async function/.test(st), 'store 需暴露 moveSegmentToFile');
+  assert(/toBaseMtime/.test(st), '跨文件搬移必须校验目标文件 mtime，防覆盖');
   /* 拖拽视觉：文件行上下半区 + 投放高亮 */
   ['dragging-file', 'drop-before', 'drop-after', 'root-zone'].forEach(k => assert(css.includes(k), '缺少样式 ' + k));
   /* 归位原语仍在（不许另起一套） */

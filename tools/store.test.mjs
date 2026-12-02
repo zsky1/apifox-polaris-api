@@ -421,6 +421,114 @@ async function main() {
     assert.equal(fs.readFileSync(p, 'utf8'), before);
   });
 
+  /* ---------- 跨文件搬段（接口移动到其它文件夹的 .http） ---------- */
+  const SRC = [
+    '# @file_id src001',
+    '@baseUrl = https://a.example.com',
+    '',
+    '### 保留段',
+    'GET {{baseUrl}}/keep',
+    'X-Keep: yes',
+    '',
+    '### 待搬段',
+    'POST {{baseUrl}}/move',
+    '# @interface_id iface-move-001',
+    'Content-Type: application/json',
+    '',
+    '// 手写注释必须原样保留',
+    '{',
+    '  "nested": { "a": 1 },',
+    '  "tab"\t: "kept"',
+    '}',
+    '',
+    '> {% client.test("ok", function(){}) %}',
+    ''
+  ].join('\n');
+  const DST = [
+    '# @file_id dst001',
+    '### 目标首段',
+    'GET https://b.example.com/first',
+    '',
+    '### 目标末段',
+    'GET https://b.example.com/last',
+    ''
+  ].join('\n');
+
+  await ok('moveSegmentAcrossTexts：段内注释/身份行/脚本逐字保留，源文件只剩其它段', () => {
+    const out = S.moveSegmentAcrossTexts(SRC, 8, DST, 6);   // 源第8行=待搬段；目标插到"目标末段"前
+    assert.ok(out, '应返回搬移结果');
+    /* 源：待搬段消失，保留段与文件头一字不差 */
+    assert.ok(!out.src.includes('### 待搬段'));
+    assert.ok(out.src.startsWith('# @file_id src001\n@baseUrl = https://a.example.com\n\n### 保留段'));
+    assert.ok(out.src.includes('GET {{baseUrl}}/keep'));
+    /* 目标：整段搬进来，顺序落在首段与末段之间 */
+    assert.ok(out.dst.includes('// 手写注释必须原样保留'));
+    assert.ok(out.dst.includes('# @interface_id iface-move-001'));
+    assert.ok(out.dst.includes('  "nested": { "a": 1 },'));
+    assert.ok(out.dst.includes('  "tab"\t: "kept"'));
+    assert.ok(out.dst.includes('> {% client.test("ok", function(){}) %}'));
+    assert.ok(out.dst.indexOf('### 目标首段') < out.dst.indexOf('### 待搬段'));
+    assert.ok(out.dst.indexOf('### 待搬段') < out.dst.indexOf('### 目标末段'));
+  });
+
+  await ok('moveSegmentAcrossTexts：beforeLine=null 追加到目标末尾，段间正好一个空行', () => {
+    const out = S.moveSegmentAcrossTexts(SRC, 8, DST, null);
+    assert.ok(out);
+    assert.ok(out.dst.indexOf('### 目标末段') < out.dst.indexOf('### 待搬段'));
+    const tail = out.dst.slice(out.dst.indexOf('### 目标末段'));
+    assert.ok(tail.includes('### 目标末段\nGET https://b.example.com/last\n\n### 待搬段'));
+    assert.ok(!out.dst.includes('### 目标末段\nGET https://b.example.com/last\n\n\n### 待搬段'));
+  });
+
+  await ok('moveSegmentAcrossTexts：源行定位失败返回 null；目标行越界容错为追加末尾', () => {
+    assert.equal(S.moveSegmentAcrossTexts(SRC, 9999, DST, null), null);
+    /* 目标行号越界（比如目标文件刚被外部改过）不报错，退化为追加到末尾 */
+    const out = S.moveSegmentAcrossTexts(SRC, 8, DST, 9999);
+    assert.ok(out);
+    assert.ok(out.dst.indexOf('### 目标末段') < out.dst.indexOf('### 待搬段'));
+  });
+
+  await ok('store.moveSegmentToFile：两个文件都正确写盘，段在目标可解析', async () => {
+    const a = path.join(dir, '跨文件-源.http');
+    const b = path.join(dir, '跨文件-目标.http');
+    fs.writeFileSync(a, SRC, 'utf8');
+    fs.writeFileSync(b, DST, 'utf8');
+    const ra = await store.read(a);
+    const rb = await store.read(b);
+    const line = ra.parsed.requests.find((r) => r.title === '待搬段').line;
+    const before = rb.parsed.requests.find((r) => r.title === '目标末段').line;
+    const res = await store.moveSegmentToFile(a, line, b, before, { baseMtime: ra.mtime, toBaseMtime: rb.mtime });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.ok(!fs.readFileSync(a, 'utf8').includes('### 待搬段'));
+    const dstText = fs.readFileSync(b, 'utf8');
+    assert.ok(dstText.includes('// 手写注释必须原样保留'));
+    assert.ok(dstText.includes('# @interface_id iface-move-001'));
+    const parsed = await store.read(b);
+    assert.deepEqual(parsed.parsed.requests.map((r) => r.title), ['目标首段', '待搬段', '目标末段']);
+    /* 身份行能被解析回 interfaceId，tab 才能重新对上 */
+    const moved = parsed.parsed.requests.find((r) => r.title === '待搬段');
+    assert.equal(moved.interfaceId, 'iface-move-001');
+  });
+
+  await ok('store.moveSegmentToFile：源文件 CONFLICT → 两个文件都不动', async () => {
+    const a = path.join(dir, '跨文件-源.http');
+    const b = path.join(dir, '跨文件-目标.http');
+    const beforeA = fs.readFileSync(a, 'utf8');
+    const beforeB = fs.readFileSync(b, 'utf8');
+    const res = await store.moveSegmentToFile(a, 1, b, null, { baseMtime: 1, toBaseMtime: 1 });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'CONFLICT');
+    assert.equal(fs.readFileSync(a, 'utf8'), beforeA);
+    assert.equal(fs.readFileSync(b, 'utf8'), beforeB);
+  });
+
+  await ok('store.moveSegmentToFile：同文件直接拒绝（应走 moveSegment）', async () => {
+    const a = path.join(dir, '跨文件-源.http');
+    const res = await store.moveSegmentToFile(a, 1, a, null, {});
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'SAME_FILE');
+  });
+
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('\n' + pass + ' checks passed');
 }

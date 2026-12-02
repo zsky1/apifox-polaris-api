@@ -48,6 +48,13 @@
   }
   function str(v) { return v == null ? '' : String(v); }
   function upper(v) { return str(v).trim().toUpperCase(); }
+  /* 路径比对键：分隔符统一、去尾斜杠、Windows 形态不分大小写（与 workspace-map.pathKey 一致）。
+   * 用于判断「墓碑指向的文件」是不是本次要重写的 Apifox 文件。 */
+  function samePathKey(p) {
+    var s = str(p).replace(/\\/g, '/').replace(/\/+$/, '');
+    if (/^[A-Za-z]:\//.test(s) || s.indexOf('//') === 0) s = s.toLowerCase();
+    return s;
+  }
   function firstText(o, keys) {
     for (var i = 0; i < keys.length; i++) {
       var v = o && o[keys[i]];
@@ -156,7 +163,18 @@
     x.envMap = x.envMap || {};
     x.fileSnapshots = x.fileSnapshots || {};
     x.pulledFiles = x.pulledFiles || [];
+    /* 被用户搬出 Apifox-*.http 的接口墓碑：key → 目标文件路径。
+     * 拉取时据此把这些接口从源文件剔除，避免下次同步又变回两份。 */
+    x.movedOut = x.movedOut || {};
     return x;
+  }
+
+  /* 接口的稳定身份：apiId 优先，否则 method + path（OpenAPI 来源没有 apiId）。
+   * 与 app.js 搬移时算的 key 必须一致，故导出到 _test 供单测核对。 */
+  function apiKey(apiId, method, path) {
+    var id = str(apiId).trim();
+    if (id) return 'id:' + id;
+    return 'mp:' + upper(method) + ' ' + str(path || '/').trim();
   }
 
   async function saveMeta(x) {
@@ -299,13 +317,34 @@
       var nodes = tree && Array.isArray(tree.nodes) ? tree.nodes : [];
       lastTree = tree;
       var apis = walkTree(nodes, '', []);
+
+      /* 墓碑（用户把接口搬去别的 .http）：拉取时跳过，免得又在原文件里生一份。
+       * 注意两件事：
+       *   ① 变量必须先声明再用——之前把声明写在 forEach 之后，拉取直接 TypeError 全挂；
+       *   ② 墓碑指向的目标文件如果就是本次要写的 Apifox 文件（用户又搬回来了），
+       *      这条墓碑必须作废，否则整份重写时会把接口从文件里抹掉。 */
+      var meta = metaObj();
+      var movedOut = meta.movedOut || {};
+      var pulledSet = {};
+      (meta.pulledFiles || []).forEach(function (p) { pulledSet[samePathKey(p)] = 1; });
+      var movedKeys = {};
+      Object.keys(movedOut).forEach(function (k) {
+        var mv = movedOut[k] || {};
+        if (mv.file && pulledSet[samePathKey(mv.file)]) { delete movedOut[k]; return; }
+        movedKeys[k] = 1;
+      });
+      var skippedMoved = 0;
+
       var byFolder = {};
       apis.forEach(function (a) {
-        var key = a.folderPath || '未分类';
-        (byFolder[key] = byFolder[key] || []).push(a);
+        var n = a.node || {};
+        var aid = firstText(n, ['id', 'apiId']) || str(n.id);
+        var key = apiKey(aid, n.method || 'GET', n.path || '/');
+        if (movedKeys[key]) { skippedMoved++; return; }   /* 已被用户搬到别的 .http，不再写回源文件 */
+        var folder = a.folderPath || '未分类';
+        (byFolder[folder] = byFolder[folder] || []).push(a);
       });
 
-      var meta = metaObj();
       var nextMeta = {
         version: 1,
         projectId: cfg.projectId,
@@ -315,7 +354,8 @@
         interfaceMap: {},
         envMap: meta.envMap || {},
         fileSnapshots: {},
-        pulledFiles: []
+        pulledFiles: [],
+        movedOut: movedOut
       };
 
       suppress++; suppressed = true;
@@ -397,6 +437,7 @@
       await d.refresh(true);
       if (window.POLARIS_API && window.POLARIS_API.reloadEnvs) await window.POLARIS_API.reloadEnvs();
       var done = '已同步 ' + apis.length + ' 个 Apifox 接口（' + (tree.source || '未知来源') + '）和 ' + envItems.length + ' 个环境';
+      if (skippedMoved) done += '；跳过 ' + skippedMoved + ' 个已移到其它文件的接口';
       if (tree && tree.note) done += '；' + tree.note;
       status(done, 'ok');
       setNote(done, 'ok');
@@ -546,18 +587,49 @@
     }
   }
 
+  /* 用户把接口从 Apifox-*.http 搬到别的 .http 时打墓碑：
+   * 下次拉取会跳过这个接口，避免它重新出现在源文件造成重复。
+   * iid 是我方拉取时写进 @interface_id 的本地身份；从 meta 反查 apiId 才算稳定 key。 */
+  async function markMovedOut(iid, method, path, targetPath) {
+    var d = docs();
+    if (!d || !d.map || !d.saveMap) return false;
+    var m = d.map();
+    var x = m && m.apifox;
+    if (!x) return false;
+    x.movedOut = x.movedOut || {};
+    var rec = (x.interfaceMap || {})[iid] || {};
+    var key = apiKey(rec.apiId, method || rec.method, path || rec.path);
+    x.movedOut[key] = { iid: iid, name: rec.name || '', file: str(targetPath), at: Date.now() };
+    try { return await d.saveMap(); } catch (e) { return false; }
+  }
+
+  /* 把接口搬回 Apifox-*.http（或用户主动恢复）时清墓碑 */
+  async function clearMovedOut(iid, method, path) {
+    var d = docs();
+    if (!d || !d.map || !d.saveMap) return false;
+    var m = d.map();
+    var x = m && m.apifox;
+    if (!x || !x.movedOut) return false;
+    var rec = (x.interfaceMap || {})[iid] || {};
+    delete x.movedOut[apiKey(rec.apiId, method || rec.method, path || rec.path)];
+    try { return await d.saveMap(); } catch (e) { return false; }
+  }
+
   window.POLARIS_APIFOX = {
     openSettings: openSettings,
     pull: pull,
     test: async function () { return invoke('apifox/test', {}); },
     invoke: invoke,
     newIid: newIid,
+    markMovedOut: markMovedOut,
+    clearMovedOut: clearMovedOut,
     config: publicCfg,
     lastTree: function () { return lastTree; },
     lastEnvs: function () { return lastEnvs; },
     /* 只读插件：不暴露任何回写钩子。保留 _test 供拉取归一化自测。 */
     _test: {
-      asArray: asArray, defHeaders: defHeaders, walkTree: walkTree
+      asArray: asArray, defHeaders: defHeaders, walkTree: walkTree, apiKey: apiKey,
+      samePathKey: samePathKey
     }
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = window.POLARIS_APIFOX;

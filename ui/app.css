@@ -129,14 +129,23 @@
 .pa-root .req-item .rr:hover{color:var(--brand);background:var(--surface-2)}
 /* 拖拽：拖动中 / 投放到某条之前之后 / 投放到分组 */
 .pa-root .req-item.dragging{opacity:.35}
-.pa-root .req-item.drop-before{box-shadow:inset 0 2px 0 var(--brand)}
-.pa-root .req-item.drop-after{box-shadow:inset 0 -2px 0 var(--brand)}
-.pa-root .reqs.drop-on,.pa-root .group-head.drop-on{background:var(--surface-2);box-shadow:inset 0 0 0 1px var(--brand);border-radius:var(--r-sm)}
+/* 插入位置指示：2px 实线比 inset 阴影更容易看清「会落在哪一行上/下」 */
+.pa-root .req-item.drop-before::after,.pa-root .req-item.drop-after::after{content:'';position:absolute;left:2px;right:2px;height:2px;background:var(--brand);border-radius:1px;pointer-events:none;box-shadow:0 0 6px -1px var(--brand)}
+.pa-root .req-item.drop-before::after{top:-1px}
+.pa-root .req-item.drop-after::after{bottom:-1px}
+.pa-root .reqs.drop-on,.pa-root .group-head.drop-on,.pa-root .folder-head.drop-on{background:var(--surface-2);box-shadow:inset 0 0 0 1px var(--brand);border-radius:var(--r-sm)}
+/* pointer 拖拽（沙箱 iframe 原生 drag 不触发）：拖动中禁文本选中，ghost 跟随光标 */
+.pa-root .req-item{touch-action:none}
+.pa-root .req-item.dragging{user-select:none;cursor:grabbing}
+.pa-root #tree.drop-on{background:var(--surface-2);box-shadow:inset 0 0 0 1px var(--brand);border-radius:var(--r-sm)}
+.drag-ghost{position:fixed;z-index:9999;pointer-events:none;padding:5px 11px;border-radius:6px;background:#1c2129;border:1px solid #4c8bf5;color:#e6e9ee;font:12px/1.4 system-ui,sans-serif;box-shadow:0 12px 30px -8px rgba(0,0,0,.6);max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* 文件级拖拽（S2.5d）：整行可拖，落点分上下半区；文件夹头 / 根区是「归位」目标 */
 .pa-root .group.dragging-file{opacity:.4}
 .pa-root .group.drop-before{box-shadow:inset 0 2px 0 var(--brand)}
 .pa-root .group.drop-after{box-shadow:inset 0 -2px 0 var(--brand)}
 .pa-root .group.drop-on{background:var(--surface-2);box-shadow:inset 0 0 0 1px var(--brand);border-radius:var(--r-sm)}
+/* 接口拖到文件夹主体（不只是标题行）也算落入该文件夹 —— 否则用户拖到文件下方的空白会掉到根目录 */
+.pa-root .folder.drop-on{background:var(--surface-2);box-shadow:inset 0 0 0 1px var(--brand);border-radius:var(--r-sm)}
 .pa-root .root-zone{min-height:14px;border-radius:var(--r-sm)}
 .pa-root .root-zone.drop-on{background:var(--surface-2);box-shadow:inset 0 0 0 1px var(--brand)}
 .pa-root .tree-empty{padding:24px 14px;text-align:center;color:var(--dimmer);font-size:11.5px;line-height:1.8}

@@ -18,7 +18,11 @@ const DBX = window.DBXBridge;
 /* ===================== 状态 + 持久化 ===================== */
 const ST_KEY='apifox.state.v2';   // 单键存全部状态（storage 256KiB/值上限足够）
 let state={ tabs:[], activeTab:null, collections:[], envs:[], activeEnv:null };
-let dragRid=null;   // 侧边栏正在拖拽的已保存请求 id
+let dragRid=null;   // 侧边栏正在拖拽的已保存请求 id（pointer 拖拽兼容原生 drag 两条路径）
+/* 接口拖拽走 pointer 事件：DBX 的 sandbox iframe 里 HTML5 原生 dragstart 不触发，
+ * 所以自己用 pointerdown/move/up 实现，落点靠 elementFromPoint，不依赖 dataTransfer。 */
+let ptrDrag=null;   // {rid,item,sx,sy,active,ghost}
+let suppressClickUntil=0;   // 拖完那一下不要触发 click 打开接口
 let ui={ sideCollapsed:false, layout:'v', reqH:240, reqW:520, timeoutMs:120000 };
 
 /* 响应字节数估算（sidecar 已返回 size，此为降级估算） */
@@ -765,6 +769,12 @@ function bindTopEvents(){
 /* 映射模式下的路径比对：统一分隔符、Windows 形态不分大小写（与 POLARIS_MAP.pathKey 一致） */
 function sidebarKey(p){ return window.POLARIS_MAP?window.POLARIS_MAP.pathKey(p):String(p||'').replace(/\\/g,'/').toLowerCase(); }
 function groupOfPath(path){ const k=sidebarKey(path); return state.collections.find(g=>g.path&&sidebarKey(g.path)===k)||null; }
+/* 是不是 Apifox 拉取生成的文件：拉取会整份重写它，所以搬进/搬出都要同步维护墓碑 */
+function isPulledFile(path){
+  const meta=DOCS.map&&DOCS.map.apifox;
+  const k=sidebarKey(path);
+  return !!(meta&&(meta.pulledFiles||[]).some(p=>sidebarKey(p)===k));
+}
 
 function renderSidebar(){
   const tree=$('#tree');
@@ -811,35 +821,71 @@ function renderFolderNode(f,q,stat){
   const M=window.POLARIS_MAP;
   const body=el('div','folder-body');
   let any=false;
-  f.files.forEach(node=>{ const n=renderMapFile(node,q,stat,f.name); if(n){ body.appendChild(n); any=true; } });
+  /* 单文件文件夹：把「文件」这一层吃掉，接口直接挂在文件夹下面。
+   * 起因：空文件夹拖入接口时会按文件夹名建一个 .http，于是侧栏成了
+   * 「pe-指定环境 > pe-指定环境 > 接口」，看着像自动多出一个文件夹。
+   * 只在「恰好 1 个文件且能读到」时隐藏；0 个（空文件夹）或 2 个以上仍按文件行走，
+   * 否则多文件就没法区分归属了。 */
+  const single=(f.files||[]).length===1?f.files[0]:null;
+  const singleG=(single&&single.exists!==false)?groupOfPath(single.path):null;
+  if(singleG){
+    const n=renderFileGroup(singleG,q,stat,{hideHead:true});
+    if(n){ body.appendChild(n); any=true; }
+  }else{
+    f.files.forEach(node=>{ const n=renderMapFile(node,q,stat,f.name); if(n){ body.appendChild(n); any=true; } });
+  }
   if(q && !any) return null;            // 搜索时整夹没有命中就不占地方
   const sec=el('div','folder'+(f.collapsed&&!q?' collapsed':''));
   const head=el('div','folder-head');
-  head.innerHTML=`<span class="caret">▼</span><span class="fname">${esc(f.name)}</span><span class="gcount">${f.files.length}</span>`;
-  head.title='文件夹 · 顺序与归属来自 wpa-workspace.json';
+  head.dataset.folder=f.name;                  // pointer 投放目标反查
+  /* 单文件时数字改成「接口数」，和文件行的语义对齐，否则用户会以为那 1 是文件夹里只有一个东西 */
+  const count=singleG?singleG.requests.length:f.files.length;
+  head.innerHTML=`<span class="caret">▼</span><span class="fname">${esc(f.name)}</span><span class="gcount">${count}</span>`;
+  head.title=singleG
+    ?('文件夹「'+f.name+'」· 接口存在 '+STORE.baseName(singleG.path)+'（只有一个文件时直接显示接口）')
+    :'文件夹 · 顺序与归属来自 wpa-workspace.json';
   const act=el('span','gact');
+  if(singleG){
+    const src=el('button','x src','&lt;/&gt;'); src.title='在 .http 源码里打开 '+STORE.baseName(singleG.path);
+    src.onclick=e=>{e.stopPropagation();openSourceForFile(singleG);};
+    act.appendChild(src);
+  }
   const ren=el('button','x','✎'); ren.title='重命名文件夹'; ren.onclick=e=>{e.stopPropagation();renameFolderFlow(f);};
   const del=el('button','x','🗑'); del.title='删除文件夹（文件退回根，不删文件）'; del.onclick=e=>{e.stopPropagation();removeFolderFlow(f);};
   act.append(ren,del); head.appendChild(act);
+  /* 文件在映射目录之外（绝对路径）时，文件行原本会标「外部」；隐藏文件层后把标记挪到文件夹上 */
+  if(singleG&&single.outside){ const tag=el('span','outside-tag','外部'); tag.title=singleG.path; head.insertBefore(tag,act); }
   head.onclick=()=>{
     const r=M.setFolderCollapsed(DOCS.map,f.name,!f.collapsed);
     if(r.ok){ DOCS.map=r.map; saveWorkspaceMap(); renderSidebar(); }
   };
-  /* 文件夹头 = 文件投放区：拖到这里 = 归入本文件夹并追加到末尾 */
+  /* 文件夹头 = 双重投放区：
+   *   · 拖文件过来 → 文件归入本文件夹（追加到末尾）
+   *   · 拖接口过来 → 接口搬进本文件夹的第一个 .http 文件（追加到末尾） */
   head.addEventListener('dragover',e=>{
-    if(!dragFile) return;
+    if(!dragFile&&!dragRid) return;
     e.preventDefault(); e.stopPropagation();
     e.dataTransfer.dropEffect='move';
     head.classList.add('drop-on');
   });
   head.addEventListener('dragleave',e=>{ if(!head.contains(e.relatedTarget)) head.classList.remove('drop-on'); });
   head.addEventListener('drop',e=>{
-    if(!dragFile) return;
+    if(!dragFile&&!dragRid) return;
     e.preventDefault(); e.stopPropagation();
     head.classList.remove('drop-on');
-    const src=dragFile; dragFile=null;
-    const hit=(DOCS.map.folders||[]).find(x=>x.name===f.name);
-    applyFileMove(src.entry,f.name,dropIndex((hit&&hit.files)||[],src.entry,null,true));
+    if(dragFile){
+      const src=dragFile; dragFile=null;
+      const hit=(DOCS.map.folders||[]).find(x=>x.name===f.name);
+      applyFileMove(src.entry,f.name,dropIndex((hit&&hit.files)||[],src.entry,null,true));
+      return;
+    }
+    /* 接口落到文件夹头：目标 = 该文件夹下第一个能读到的文件分组 */
+    const rid=dragRid; dragRid=null;
+    const first=(f.files||[])[0];
+    if(!first){ setStatus('文件夹「'+f.name+'」里还没有 .http 文件，先挂载一个再拖','warn'); return; }
+    const g=state.collections.find(x=>x.path&&M.toAbs(DOCS.dir,first.entry)===x.path);
+    if(!g){ setStatus('目标文件夹里的文件还没载入，稍后再拖','warn'); return; }
+    moveSaved(rid,g.id,null);
   });
   sec.append(head,body);
   return sec;
@@ -937,18 +983,28 @@ function bindFileDrag(elem,node,folder){
 
 function bindRootDrop(zone){
   zone.addEventListener('dragover',e=>{
-    if(!dragFile) return;
+    if(!dragFile&&!dragRid) return;
     e.preventDefault();
     e.dataTransfer.dropEffect='move';
     zone.classList.add('drop-on');
   });
   zone.addEventListener('dragleave',e=>{ if(!zone.contains(e.relatedTarget)) zone.classList.remove('drop-on'); });
   zone.addEventListener('drop',e=>{
-    if(!dragFile) return;
+    if(e.target!==zone) return;            // 落在具体文件/请求上由它们自己处理
+    if(!dragFile&&!dragRid) return;
     e.preventDefault();
     zone.classList.remove('drop-on');
-    const src=dragFile; dragFile=null;
-    applyFileMove(src.entry,null,dropIndex(DOCS.map.unfiled||[],src.entry,null,true));
+    if(dragFile){
+      const src=dragFile; dragFile=null;
+      applyFileMove(src.entry,null,dropIndex(DOCS.map.unfiled||[],src.entry,null,true));
+      return;
+    }
+    const rid=dragRid; dragRid=null;
+    const first=(DOCS.map.unfiled||[])[0];
+    if(!first){ setStatus('根目录下还没有 .http 文件，先挂载一个再拖','warn'); return; }
+    const g=state.collections.find(x=>x.path&&window.POLARIS_MAP.toAbs(DOCS.dir,first.entry)===x.path);
+    if(!g){ setStatus('根目录下的文件还没载入，稍后再拖','warn'); return; }
+    moveSaved(rid,g.id,null);
   });
 }
 
@@ -980,14 +1036,18 @@ function renderMissingFile(node){
   return item;
 }
 
-/* 一个文件分组（含请求行）。返回 null 表示被搜索过滤掉了。 */
-function renderFileGroup(g,q,stat){
+/* 一个文件分组（含请求行）。返回 null 表示被搜索过滤掉了。
+ * opts.hideHead：不渲染文件标题行，请求直接挂在调用方（单文件文件夹）下面。
+ *   此时文件没有自己的折叠状态与拖拽手柄——折叠跟文件夹走，文件名只出现在 tooltip 与源码入口上。 */
+function renderFileGroup(g,q,stat,opts){
+    const hideHead=!!(opts&&opts.hideHead);
     const matched=g.requests.filter(r=>!q||r.name.toLowerCase().includes(q)||r.url.toLowerCase().includes(q));
     stat.total+=g.requests.length;
     if(q && !matched.length && !g.name.toLowerCase().includes(q)) return null;
     const list=q?matched:g.requests; stat.shown+=list.length;
     const gEl=el('div','group'+(g.collapsed&&!q?' collapsed':''));
     const head=el('div','group-head');
+    head.dataset.gid=g.id;                     // pointer 投放目标反查
     head.innerHTML=`<span class="caret">▼</span><span class="gname">${esc(g.name)}</span><span class="gcount">${g.requests.length}</span>`;
     if(g.error){ head.title='解析失败：'+g.error; head.querySelector('.gcount').textContent='!'; }
     else if(g.path){ head.title=g.path; }
@@ -1007,6 +1067,7 @@ function renderFileGroup(g,q,stat){
     head.addEventListener('dragleave',e=>{ if(!head.contains(e.relatedTarget)) head.classList.remove('drop-on'); });
     head.addEventListener('drop',e=>{ if(!dragRid) return; e.preventDefault(); e.stopPropagation(); head.classList.remove('drop-on'); const rid=dragRid; dragRid=null; moveSaved(rid,g.id,null); });
     gEl.appendChild(head);
+    if(hideHead) head.style.display='none';
     const reqs=el('div','reqs');
     /* 分组空白区 / 空分组：追加到末尾 */
     reqs.addEventListener('dragover',e=>{ if(!dragRid) return; e.preventDefault(); e.dataTransfer.dropEffect='move'; reqs.classList.add('drop-on'); });
@@ -1017,24 +1078,14 @@ function renderFileGroup(g,q,stat){
       item.innerHTML=`<span class="mb ${methodColor(r.method)}">${r.method}</span><span class="rn">${esc(r.name)}</span>`;
       const rn=el('button','rx rr','✎'); rn.title='重命名'; rn.onclick=e=>{e.stopPropagation();renameSaved(g,r);};
       const x=el('button','rx','✕'); x.title='删除'; x.onclick=e=>{e.stopPropagation();deleteSaved(g,r);};
-      item.append(rn,x); item.onclick=()=>openSaved(r);
+      item.append(rn,x);
+      item.dataset.rid=r.id;                  // pointer 落点反查用
+      item.onclick=()=>{ if(Date.now()<suppressClickUntil) return; openSaved(r); };
       const nameEl=item.querySelector('.rn');
       if(nameEl) nameEl.ondblclick=e=>{ e.stopPropagation(); renameSaved(g,r); };
-      /* 拖拽：同一文件内调顺序 = 整段搬移（S2.5d）；跨文件搬段仍不做（会丢注释，留 1.0.1） */
-      item.draggable=true;
-      item.title=DOCS.enabled?'双击重命名 · 拖动可调整同一文件内的顺序':'双击重命名 · 拖拽可移动到其他分组';
-      item.addEventListener('dragstart',e=>{ dragRid=r.id; dragFile=null; item.classList.add('dragging'); try{ e.dataTransfer.effectAllowed='move'; e.dataTransfer.setData('text/plain',r.id); }catch(_){} });
-      item.addEventListener('dragend',()=>{ dragRid=null; item.classList.remove('dragging'); $$('#tree .drop-before,#tree .drop-after,#tree .drop-on').forEach(n=>{ n.classList.remove('drop-before','drop-after','drop-on'); }); });
-      item.addEventListener('dragover',e=>{ if(!dragRid||dragRid===r.id) return; e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect='move'; const rt=item.getBoundingClientRect(); const after=(e.clientY-rt.top)>rt.height/2; item.classList.toggle('drop-after',after); item.classList.toggle('drop-before',!after); });
-      item.addEventListener('dragleave',()=>{ item.classList.remove('drop-before','drop-after'); });
-      item.addEventListener('drop',e=>{
-        if(!dragRid) return; e.preventDefault(); e.stopPropagation();
-        const after=item.classList.contains('drop-after');
-        item.classList.remove('drop-before','drop-after');
-        const rid=dragRid; dragRid=null;
-        if(after){ const next=nextSavedId(g,r.id); if(next) moveSaved(rid,g.id,next); else moveSaved(rid,g.id,null); }
-        else moveSaved(rid,g.id,r.id);
-      });
+      /* 拖拽：pointer 事件（沙箱 iframe 里原生 drag 不触发）；段内注释与身份行原样保留 */
+      item.title=DOCS.enabled?'双击重命名 · 拖动可调整顺序或搬到其它文件夹的文件里':'双击重命名 · 拖拽可移动到其他分组';
+      item.addEventListener('pointerdown',e=>startReqDrag(e,r.id,item));
       reqs.appendChild(item);
     });
   gEl.appendChild(reqs);
@@ -2473,29 +2524,121 @@ function renameGroup(g){
   });
 }
 
+/* 构造「目标文件夹 / 文件」下拉。
+ * 坑1：optgroup 的 label 在原生 select 里不可选，用户会以为文件夹"选不了"——
+ *      所以改成扁平 option，直接把「文件夹 / 文件」写进显示文本。
+ * 坑2：Windows 路径大小写、/ 与 \ 混用很常见，绝对不能用 === 比路径——
+ *      统一走 sidebarKey() 归一化。
+ * 坑3：文件夹里一个 .http 都没有时，按「文件」列会整个消失——用户看到的是
+ *      「明明有这个文件夹却选不到」。所以空文件夹单列一条 folder:// 选项，
+ *      选中后当场建一个 .http 再搬（见 ensureFolderFile）。 */
+const FOLDER_OPT='folder://';
+function folderFileOptions(currentPath){
+  const M=window.POLARIS_MAP;
+  const seen=Object.create(null);
+  const rows=[];
+  const push=(folder,abs,name)=>{
+    if(!abs) return;
+    const k=sidebarKey(abs);
+    if(seen[k]) return;
+    seen[k]=1;
+    /* 文件夹里只有一个文件且与文件夹同名时，侧栏已经把它折叠成一层，
+     * 下拉里也别再写成「A / A」——直接叫 A，和用户看到的层级一致。 */
+    const label=folder?(name&&name!==folder?folder+' / '+name:folder):('根目录 / '+name);
+    rows.push({abs:abs,label:label});
+  };
+  if(M&&DOCS.map&&DOCS.mapLoaded){
+    /* 传 null：不看磁盘存在性，映射里登记过的文件全部列出（否则刚建的空文件会被漏掉） */
+    const view=M.resolve(DOCS.map,DOCS.dir,null);
+    (view.folders||[]).forEach(f=>{
+      const files=f.files||[];
+      if(!files.length){
+        rows.push({abs:FOLDER_OPT+f.name,label:f.name+' /（空文件夹 · 移入时新建 .http）'});
+        return;
+      }
+      files.forEach(node=>push(f.name,M.toAbs(DOCS.dir,node.entry),node.name));
+    });
+    (view.unfiled||[]).forEach(node=>push('',M.toAbs(DOCS.dir,node.entry),node.name));
+  }
+  /* 侧栏里有、但映射没登记的也补上，保证"列表有几个文件下拉就几个" */
+  (state.collections||[]).forEach(g=>{
+    if(g.path) push('',g.path,g.name);
+  });
+  if(!rows.length) return '<option value="">（暂无可选文件）</option>';
+  const cur=sidebarKey(currentPath);
+  return rows.map(r=>
+    `<option value="${esc(r.abs)}"${sidebarKey(r.abs)===cur?' selected':''}>${esc(r.label)}</option>`).join('');
+}
+
 function renameSaved(g,r){
-  PD.ask('重命名请求',{value:r.name},async n=>{
+  /* 文件真源：一次弹窗同时改「名称」和「目标文件夹/文件」，段内注释与身份行原样保留 */
+  if(DOCS.enabled && r.httpSource && g.path){
+    PD.askForm('编辑接口',{sub:'改名，或把它移到另一个文件夹下的 .http 文件'},[
+      {key:'name',label:'接口名称',type:'text',value:r.name},
+      {key:'target',label:'目标文件夹 / 文件',type:'select',html:folderFileOptions(g.path)},
+    ],async vals=>{
+      const name=(vals.name||'').trim();
+      if(!name){ setStatus('名称不能为空','err'); return false; }
+      let target=vals.target||'';
+      if(!target){ setStatus('请选择一个目标文件','err'); return false; }
+
+      /* 选了空文件夹：先建一个 .http 挂进去，再按普通文件搬。
+       * 注意这一步会 refreshDocs，g/r 会变成旧对象 —— 下面统一改用 gx/rx。 */
+      let gx=g, rx=r;
+      if(target.indexOf(FOLDER_OPT)===0){
+        const ng=await ensureFolderFile(target.slice(FOLDER_OPT.length));
+        if(!ng) return false;
+        target=ng.path;
+        const again=findSaved(r.id);
+        if(!again){ setStatus('搬移失败：接口已不在侧栏','err'); return false; }
+        gx=again.g; rx=again.r;
+      }
+
+      /* 先改名：只改这一段里的 ### 标题，段落级写回 */
+      if(name!==rx.name){
+        const res=await DOCS.store.writeRequest(gx.path,{
+          line:rx.httpSource.line, method:rx.method, title:name, name:name,
+          interfaceId:rx.httpSource.interfaceId||null
+        },{ baseMtime:gx.mtime });
+        if(!res.ok){
+          if(res.reason==='CONFLICT'){ await refreshDocs(true); setStatus('文件已被别处修改，已重新载入；确认后再改','warn'); return false; }
+          setStatus('改名失败：'+(res.reason||''),'err'); return false;
+        }
+      }
+
+      /* 再搬移（跨文件时走逐字节搬段；同文件跳过）。refresh 一次拿到改名后的新对象。 */
+      const moved=sidebarKey(target)!==sidebarKey(gx.path);
+      if(moved){
+        await refreshDocs(true);
+        const cur=findSaved(r.id);
+        if(!cur){ setStatus('搬移失败：接口已不在侧栏','err'); return; }
+        const dst=groupOfPath(target);
+        if(!dst){ setStatus('搬移失败：目标文件不在侧栏','err'); return false; }
+        await moveSaved(r.id,dst.id,null);
+      }else{
+        const ng=await patchGroup(gx.path);
+        if(ng){
+          const nr=ng.requests.find(x=>x.interfaceId===rx.interfaceId)||ng.requests.find(x=>x.name===name);
+          if(nr) state.tabs.forEach(t=>{ if(t.savedId===r.id){ t.savedId=nr.id; t.name=name; setTabDocRef(t,gx.path,nr,ng.mtime); } });
+        }
+      }
+      /* 同步已打开 tab 的标题（跨文件搬移后 id 换了，按 docRef 找） */
+      state.tabs.forEach(t=>{
+        const ref=t.docRef;
+        if(ref&&ref.name!==name&&((ref.interfaceId&&ref.interfaceId===rx.interfaceId)||ref.name===rx.name)){
+          t.name=name; ref.name=name;
+        }
+      });
+      persist(); renderSidebar(); renderTabs();
+      setStatus(moved?('已把「'+name+'」移动到「'+target.split(/[\\/]/).pop()+'」'):('已重命名为「'+name+'」'),'ok');
+    });
+    return;
+  }
+  /* 旧 storage 分支 */
+  PD.ask('重命名请求',{value:r.name},n=>{
     if(n==null) return;
     const name=(n||'').trim(); if(!name||name===r.name) return;
-    if(DOCS.enabled && r.httpSource){
-      /* 改名 = 改这一段里的 ### 标题，仍然只动这一段 */
-      const res=await DOCS.store.writeRequest(r.httpSource.file,{
-        line:r.httpSource.line, method:r.method, title:name, name:name,
-        interfaceId:r.httpSource.interfaceId||null
-      },{ baseMtime:g.mtime });
-      if(!res.ok){
-        if(res.reason==='CONFLICT'){ await refreshDocs(true); setStatus('文件已被别处修改，已重新载入；确认后再改名','warn'); return; }
-        setStatus('改名失败：'+(res.reason||''),'err'); return;
-      }
-      const ng=await patchGroup(g.path);
-      if(ng&&ng.requests[res.segment]){
-        const nr=ng.requests[res.segment];
-        state.tabs.forEach(t=>{ if(t.savedId===r.id){ t.savedId=nr.id; t.name=name; setTabDocRef(t,g.path,nr,ng.mtime); } });
-      }
-      renderSidebar(); renderTabs();
-      setStatus('已重命名为「'+name+'」','ok');
-      return;
-    }
+    g.requests.splice(g.requests.indexOf(r),1);
     r.name=name;
     state.tabs.forEach(t=>{ if(t.savedId===r.id) t.name=name; });   // 同步已打开的 tab 标题
     persist(); renderSidebar(); renderTabs();
@@ -2503,8 +2646,8 @@ function renameSaved(g,r){
   });
 }
 /* 拖拽移动：把请求 rid 移到分组 toGid；beforeRid 指定插入到哪个请求之前，null = 追加到末尾
- * 文件真源下（S2.5d）同一文件内调序走「整段搬移」：只重排 ### 段的先后，段内字节不动。
- * 跨文件搬段仍不做 —— 那要连注释一起搬，留到 1.0.1。 */
+ * 文件真源下：同一文件内调序走整段搬移；跨文件（含跨文件夹）走 moveSegmentToFile —— 段内
+ * 注释 / 空行 / 身份行逐字节保留，不做 parse/serialize。 */
 function moveSaved(rid,toGid,beforeRid){
   if(!rid||beforeRid===rid) return;
   if(DOCS.enabled) return moveRequestInFile(rid,toGid,beforeRid);
@@ -2522,31 +2665,235 @@ function moveSaved(rid,toGid,beforeRid){
 }
 
 async function moveRequestInFile(rid,toGid,beforeRid){
-  const src=findSaved(rid); if(!src) return;
-  const dst=state.collections.find(g=>g.id===toGid); if(!dst) return;
-  if(!src.g.path||!dst.path||src.g.path!==dst.path){
-    setStatus('跨文件搬段会丢注释，留到 1.0.1；同一文件内可以直接拖动调整顺序','warn');
-    return;
+  /* 拖了没反应最难查，所以每个提前退出都给一句状态栏提示 */
+  const src=findSaved(rid);
+  if(!src){ setStatus('找不到这条接口（侧栏可能刚被刷新），请再拖一次','warn'); return; }
+  const dst=state.collections.find(g=>g.id===toGid);
+  if(!dst){ setStatus('找不到目标文件，请再拖一次','warn'); return; }
+  if(!src.r.httpSource||!src.r.httpSource.line){
+    setStatus('这条接口没有文件位置信息（可能来自旧数据），请刷新后重试','warn'); return;
   }
-  if(!src.r.httpSource||!src.r.httpSource.line) return;
   const before=dst.requests.find(x=>x.id===beforeRid);
-  const res=await DOCS.store.moveSegment(src.g.path,src.r.httpSource.line,
-    (before&&before.httpSource?before.httpSource.line:null),{baseMtime:src.g.mtime});
+  const beforeLine=before&&before.httpSource?before.httpSource.line:null;
+  const cross=!src.g.path||!dst.path||sidebarKey(src.g.path)!==sidebarKey(dst.path);
+
+  let res;
+  if(cross){
+    /* 跨文件 / 跨文件夹：段内字节原样搬，不重新序列化 */
+    res=await DOCS.store.moveSegmentToFile(src.g.path,src.r.httpSource.line,dst.path,beforeLine,
+      {baseMtime:src.g.mtime,toBaseMtime:dst.mtime});
+  }else{
+    /* 同一文件内：只重排段的先后 */
+    res=await DOCS.store.moveSegment(src.g.path,src.r.httpSource.line,beforeLine,{baseMtime:src.g.mtime});
+  }
   if(!res.ok){
     if(res.reason==='CONFLICT'){
       await refreshDocs(true);
-      setStatus('文件已被别处修改，已重新载入；确认后再拖一次','warn');
+      setStatus('文件「'+(res.which==='dst'?dst.name:src.g.name)+'」已被别处修改，已重新载入；确认后再拖一次','warn');
       return;
     }
-    setStatus('调整顺序失败：'+(res.reason||''),'err');
+    setStatus((cross?'移动接口失败：':'调整顺序失败：')+(res.reason||''),'err');
     return;
   }
-  if(res.moved===false) return;          // 拖回原位：什么都不用做
-  await refreshDocs(true);               // 重读 + rebindTabs：行号变了，tab 要重新对上
-  setStatus('已调整请求顺序','ok');
+  if(res.moved===false){ setStatus('位置没有变化（松手位置和原来一样）','warn'); return; }   // 拖回原位
+  await refreshDocs(true);               // 重读 + rebindTabs：行号/文件都变了，tab 要重新对上
+  /* 墓碑只服务于「从 Apifox-*.http 搬出来」这一件事：
+   *   · 搬到非 Apifox 文件 → 打墓碑，下次拉取不再写回源文件；
+   *   · 又搬回 Apifox 文件   → 清墓碑，否则下次拉取整份重写会把它抹掉（数据丢失）；
+   *   · 普通文件之间搬来搬去 → 与 Apifox 无关，不打墓碑。 */
+  if(cross && src.r.interfaceId && window.POLARIS_APIFOX){
+    const iid=src.r.interfaceId;
+    const meta=window.POLARIS_MAP&&DOCS.map&&DOCS.map.apifox?DOCS.map.apifox:null;
+    const rec=meta&&meta.interfaceMap?meta.interfaceMap[iid]:null;
+    if(rec){
+      const m=rec.method||src.r.method, p=rec.path||src.r.url;
+      const A=window.POLARIS_APIFOX;
+      try{
+        if(isPulledFile(dst.path)&&A.clearMovedOut) await A.clearMovedOut(iid,m,p);
+        else if(isPulledFile(src.g.path)&&A.markMovedOut) await A.markMovedOut(iid,m,p,dst.path);
+      }catch(e){}
+    }
+  }
+  /* 回执说清「落到谁的上面/下面」，调完顺序能立刻对账，不用自己数行 */
+  const bm=dst.requests.find(x=>x.id===beforeRid);
+  const where=bm?('「'+bm.name+'」之前'):'末尾';
+  setStatus(cross
+    ?('已把「'+src.r.name+'」移到「'+dst.name+'」的'+where)
+    :('已把「'+src.r.name+'」移到'+where),'ok');
 }
-/* 同一分组内 r 的下一个请求 id（拖到底部时用），没有则 null */
-function nextSavedId(g,rid){ const i=g.requests.findIndex(x=>x.id===rid); if(i<0) return null; const n=g.requests[i+1]; return n?n.id:null; }
+/* 落点 → 插入位置的换算见 drop-target.js 的 insertBeforeId（纯函数，有单测） */
+
+/* ---------- 接口拖拽：pointer 事件（沙箱 iframe 里原生 drag 不触发，改用 pointer） ----------
+ * 之所以不靠 HTML5 drag：DBX 的 iframe 是 sandbox="allow-scripts"，实测 dragstart
+ * 完全不派发，draggable=true 也没用。pointerdown/move/up 在普通 iframe 里照常工作。
+ * 落点用 document.elementFromPoint + closest 找可投放元素，不依赖 dataTransfer。 */
+function clearDropMarks(){
+  $$('#tree .drop-before,#tree .drop-after,#tree .drop-on').forEach(n=>n.classList.remove('drop-before','drop-after','drop-on'));
+}
+function startReqDrag(e,rid,item){
+  if(e.button!=null && e.button!==0) return;
+  if(e.target&&e.target.closest&&e.target.closest('button')) return;   // ✎/✕ 不触发拖
+  e.preventDefault();                    // 阻止文本选中 / 原生 drag 抢事件
+  ptrDrag={ rid:rid, item:item, sx:e.clientX, sy:e.clientY, lx:e.clientX, ly:e.clientY, active:false, ghost:null, raf:0 };
+  document.addEventListener('pointermove',onReqDragMove);
+  document.addEventListener('pointerup',onReqDragEnd);
+  document.addEventListener('pointercancel',onReqDragEnd);
+}
+/* 落点判定：从最内层往外一层层认领，保证「落在文件夹/文件的主体区域」也能命中，
+ * 而不是穿到 #tree 被当成「回根目录」——只认标题行时，用户拖到文件夹空白处就会掉到根上。
+ * 具体规则在 drop-target.js（纯函数，有单测兜着），这里只做一层薄封装。 */
+function resolveReqDrop(hit,selfItem){
+  return window.POLARIS_DROP?window.POLARIS_DROP.resolve(hit,selfItem):null;
+}
+/* 按坐标重算高亮。onReqDragMove 与自动滚动都会调它——滚动后指针没动，但落点换了行，
+ * 不重算的话高亮会停在滚走的那一行上，松手位置和看到的位置对不上。
+ * selfItem 默认取当前拖拽项；end 阶段 ptrDrag 已置空，所以显式传进来。 */
+function refreshDropMarksAt(x,y,selfItem){
+  clearDropMarks();
+  const self=selfItem!==undefined?selfItem:(ptrDrag&&ptrDrag.item);
+  const hit=document.elementFromPoint(x,y);
+  const t=resolveReqDrop(hit,self);
+  if(!t) return null;
+  if(t.kind==='req') markReqDrop(t.el,y);
+  else if(t.el) t.el.classList.add('drop-on');
+  return t;
+}
+/* 拖到侧栏上下边缘时持续自动滚动：Apifox-未分类.http 有 70+ 段，不滚根本够不到远处的落点。
+ * 用 rAF 独立驱动（不靠 pointermove），指针停在边缘不动也能一直滚。 */
+function dragAutoScroll(){
+  const d=ptrDrag;
+  if(!d||!d.active) return;
+  const tree=$('#tree');
+  if(tree){
+    const r=tree.getBoundingClientRect();
+    const edge=48, speed=16;
+    let dy=0;
+    if(d.lx>=r.left&&d.lx<=r.right){
+      if(d.ly<r.top+edge) dy=-Math.ceil(speed*Math.min(1,(r.top+edge-d.ly)/edge));
+      else if(d.ly>r.bottom-edge) dy=Math.ceil(speed*Math.min(1,(d.ly-(r.bottom-edge))/edge));
+    }
+    if(dy){
+      const before=tree.scrollTop;
+      tree.scrollTop=before+dy;
+      if(tree.scrollTop!==before) refreshDropMarksAt(d.lx,d.ly);
+    }
+  }
+  d.raf=requestAnimationFrame(dragAutoScroll);
+}
+function onReqDragMove(e){
+  if(!ptrDrag) return;
+  ptrDrag.lx=e.clientX; ptrDrag.ly=e.clientY;
+  const dist=Math.abs(e.clientX-ptrDrag.sx)+Math.abs(e.clientY-ptrDrag.sy);
+  if(!ptrDrag.active){
+    if(dist<6) return;                   // 阈值：小于 6px 视为点击，不进入拖拽
+    ptrDrag.active=true;
+    dragRid=ptrDrag.rid; dragFile=null;
+    ptrDrag.item.classList.add('dragging');
+    const ghost=el('div','drag-ghost');
+    const name=ptrDrag.item.querySelector('.rn');
+    ghost.textContent=name?name.textContent:ptrDrag.rid;
+    document.body.appendChild(ghost);
+    ptrDrag.ghost=ghost;
+    ptrDrag.raf=requestAnimationFrame(dragAutoScroll);
+  }
+  e.preventDefault();
+  const gh=ptrDrag.ghost;
+  if(gh){ gh.style.left=(e.clientX+14)+'px'; gh.style.top=(e.clientY+10)+'px'; }
+  refreshDropMarksAt(e.clientX,e.clientY);
+}
+function markReqDrop(item,y){
+  const rt=item.getBoundingClientRect();
+  const after=(y-rt.top)>rt.height/2;
+  item.classList.toggle('drop-after',after);
+  item.classList.toggle('drop-before',!after);
+}
+function onReqDragEnd(e){
+  document.removeEventListener('pointermove',onReqDragMove);
+  document.removeEventListener('pointerup',onReqDragEnd);
+  document.removeEventListener('pointercancel',onReqDragEnd);
+  const d=ptrDrag;
+  if(!d) return;
+  if(d.raf){ cancelAnimationFrame(d.raf); d.raf=0; }
+  ptrDrag=null;
+  if(!d.active){ dragRid=null; return; }        // 纯点击：交给 onclick 打开接口
+  /* 清理放在最前面：任何 early return 都不能把 ghost 和 dragging 样式留在界面上 */
+  d.item.classList.remove('dragging');
+  if(d.ghost){ d.ghost.remove(); }
+  if(Date.now()<suppressClickUntil){ dragRid=null; clearDropMarks(); return; }
+  suppressClickUntil=Date.now()+350;            // 吞掉拖拽后紧跟的 click
+  /* 顺序很关键：先按松手坐标重算高亮、把「上半区/下半区」读出来，再清标记。
+   * 旧代码先 clearDropMarks() 再读 classList，标记已被抹掉 → after 永远 false，
+   * 于是不论拖到目标上方还是下方，都按「插到目标之前」处理，位置总是差一行。 */
+  const t=refreshDropMarksAt(e.clientX,e.clientY,d.item);
+  const afterAt=!!(t&&t.kind==='req'&&t.el.classList.contains('drop-after'));
+  clearDropMarks();
+  const rid=d.rid; dragRid=null;
+  if(!t) return;
+  if(t.kind==='req'){
+    const after=afterAt;
+    const overRid=t.el.dataset.rid;
+    const grp=state.collections.find(g=>Array.isArray(g.requests)&&g.requests.some(x=>x.id===overRid));
+    if(!grp) return;
+    /* 「放到某条下面」= 插到它的下一条之前（规则在 drop-target.js，有单测）。
+     * 上一版这里 after 直接传 null（=追加到文件末尾），所以拖到列表中间也会被扔到最末尾，
+     * 表现就是「同一文件夹内调不了位置」——这是本次的根因。 */
+    const D=window.POLARIS_DROP;
+    const ids=grp.requests.map(x=>x.id);
+    const beforeRid=D&&D.insertBeforeId?D.insertBeforeId(ids,overRid,after):(after?null:overRid);
+    if(beforeRid===rid) return;            // 落到自己原来的位置：无变化
+    moveSaved(rid,grp.id,beforeRid);
+    return;
+  }
+  if(t.kind==='file'){ if(t.gid) moveSaved(rid,t.gid,null); return; }
+  if(t.kind==='folder'){ if(t.folder) dropReqToFolder(rid,t.folder); return; }
+  dropReqToRoot(rid);                    // 根区 / 侧栏空白 = 回根目录
+}
+/* 目标文件夹里还没有 .http 文件时，当场建一个挂进去再搬 —— 空文件夹也能当落点 */
+async function ensureFolderFile(fname){
+  const M=window.POLARIS_MAP;
+  if(!M||!DOCS.map||!DOCS.store) return null;
+  const f=(DOCS.map.folders||[]).find(x=>x.name===fname);
+  if(f&&f.files&&f.files.length){
+    const g=groupOfPath(M.toAbs(DOCS.dir,f.files[0]));
+    if(g) return g;
+    setStatus('文件夹「'+fname+'」里的文件还没载入，稍后再试','warn');
+    return null;
+  }
+  const base=(fname||'接口').replace(/[\\/:*?"<>|]/g,'_').trim()||'接口';
+  let created=null;
+  for(let i=1;i<=20;i++){
+    const c=await DOCS.store.createCollection(i===1?base:base+'-'+i);
+    if(c.ok){ created=c.path; break; }
+    if(c.reason!=='EXISTS'){ setStatus('新建文件失败：'+(c.reason||''),'err'); return null; }
+  }
+  if(!created){ setStatus('新建文件失败：同名文件太多','err'); return null; }
+  const reg=M.register(DOCS.map,DOCS.dir,created);
+  let next=reg.map;
+  const mv=M.moveTo(next,M.toEntry(DOCS.dir,created),fname,null);
+  if(mv.ok) next=mv.map;
+  DOCS.map=next;
+  if(!await saveWorkspaceMap()) return null;
+  await refreshDocs(true);
+  const g=groupOfPath(created);
+  if(!g){ setStatus('新建的文件还没载入，稍后再试','warn'); return null; }
+  setStatus('文件夹「'+fname+'」里没有文件，已新建「'+STORE.baseName(created)+'」','ok');
+  return g;
+}
+/* 接口落到文件夹头 / 文件夹主体：目标 = 该文件夹第一个文件；空文件夹则新建一个 */
+async function dropReqToFolder(rid,fname){
+  const g=await ensureFolderFile(fname);
+  if(!g) return;
+  moveSaved(rid,g.id,null);
+}
+/* 接口落到根目录空白 */
+function dropReqToRoot(rid){
+  const M=window.POLARIS_MAP;
+  const first=(DOCS.map&&DOCS.map.unfiled||[])[0];
+  if(!first){ setStatus('根目录下还没有 .http 文件，先挂载一个再拖','warn'); return; }
+  const g=groupOfPath(M.toAbs(DOCS.dir,first.entry||first));
+  if(!g){ setStatus('根目录下的文件还没载入，稍后再拖','warn'); return; }
+  moveSaved(rid,g.id,null);
+}
 
 function deleteGroup(g){
   if(DOCS.enabled && g.path){

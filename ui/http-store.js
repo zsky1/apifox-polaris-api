@@ -204,6 +204,92 @@
     return prefix + rest.join('');
   }
 
+  /* ---- 跨文件搬段（保留段内注释 / 空行 / 手写排版） ----
+   * 与 moveSegmentText 的区别：那段只在同一文件里重排；这里要把源段整块搬到**另一个文件**。
+   * 做法仍然是「按偏移切原文」而不是 parse/serialize —— 段内一个字符都不动。
+   * 唯一被规范化的是段与段之间的空行：插入块自身尾部空行会被压成一个空行，
+   * 保证搬过去之后段间分隔干净（.http 里空行没有语义，不影响解析）。 */
+  function splitSegmentsRaw(text) {
+    var t = String(text == null ? '' : text);
+    var g = segments(t);
+    var offs = [0];
+    var re = /\r?\n/g, m;
+    while ((m = re.exec(t))) offs.push(m.index + m[0].length);
+    if (offs.length !== g.lines.length) return null;
+    var cuts = g.marks.map(function (i) { return offs[i]; });
+    var chunks = cuts.map(function (c, i) {
+      return t.slice(c, i + 1 < cuts.length ? cuts[i + 1] : t.length);
+    });
+    return {
+      eol: g.eol, marks: g.marks, chunks: chunks, lineCount: g.lines.length,
+      prefix: cuts.length ? t.slice(0, cuts[0]) : t
+    };
+  }
+
+  /* 给定 1-based 行号，找出它落在第几个 ### 段（0-based）。
+   * 行号超出文件实际行数 → -1（不把越界行误当成最后一段，避免搬错段）。 */
+  function segIndexAt(raw, line) {
+    if (!line || !raw || !raw.marks || !raw.marks.length) return -1;
+    var ln = Math.max(0, Number(line) - 1);
+    if (ln >= raw.lineCount) return -1;
+    for (var i = 0; i < raw.marks.length; i++) {
+      var startsHere = raw.marks[i] <= ln;
+      var endsBeforeNext = i + 1 >= raw.marks.length || ln < raw.marks[i + 1];
+      if (startsHere && endsBeforeNext) return i;
+    }
+    return -1;
+  }
+
+  /* 去掉文本末尾的整行空行（含它们前面的换行），返回净文本。 */
+  function stripTrailingBlankLines(text) {
+    var s = String(text == null ? '' : text);
+    var sp = splitLines(s);
+    var lines = sp.lines.slice();
+    while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
+    return { text: lines.join(sp.eol), eol: sp.eol };
+  }
+
+  /* 纯函数：把 srcText 中 fromLine 所在段搬到 dstText 的 beforeLine 段之前（null = 末尾）。
+   * 返回 { src, dst, block }；定位失败返回 null。srcText === dstText 时不支持（应走 moveSegmentText）。 */
+  function moveSegmentAcrossTexts(srcText, fromLine, dstText, beforeLine) {
+    var src = splitSegmentsRaw(srcText);
+    var dst = splitSegmentsRaw(dstText);
+    if (!src || !dst) return null;
+    var from = segIndexAt(src, fromLine);
+    if (from < 0) return null;
+
+    var rawBlock = src.chunks[from];
+    var block = stripTrailingBlankLines(rawBlock).text;   /* 段内原文，去掉尾部空行 */
+
+    /* 源：删掉该段，其余段逐字节保留 */
+    var srcChunks = src.chunks.slice();
+    srcChunks.splice(from, 1);
+    var newSrc = src.prefix + srcChunks.join('');
+
+    /* 目标：插入块。段间统一空一行；目标无段（空文件）时直接写块。 */
+    var eol = dst.eol;
+    var piece = block + eol + eol;
+    var newDst;
+    if (!dst.chunks.length) {
+      newDst = dst.prefix + block + eol;
+    } else if (beforeLine == null || beforeLine === '') {
+      var clean = stripTrailingBlankLines(dstText);
+      newDst = clean.text + eol + eol + block + eol;
+    } else {
+      var at = segIndexAt(dst, beforeLine);
+      /* 目标行号越界（目标文件刚被外部改过）不报错，退化为追加到末尾 */
+      if (at < 0) {
+        var cleanDst = stripTrailingBlankLines(dstText);
+        newDst = cleanDst.text + eol + eol + block + eol;
+      } else {
+        var dstChunks = dst.chunks.slice();
+        dstChunks.splice(at, 0, piece);
+        newDst = dst.prefix + dstChunks.join('');
+      }
+    }
+    return { src: newSrc, dst: newDst, block: rawBlock };
+  }
+
   /* ---------- 面向前端的宿主（走 sidecar） ---------- */
 
   function invokeHost(invoke) {
@@ -413,6 +499,46 @@
         var w = await store.writeText(path, next, { baseMtime: cur.mtime });
         if (!w.ok) return w;
         return { ok: true, moved: true, path: path };
+      },
+
+      /* 跨文件搬段：把 fromPath 中 fromLine 所在的 ### 段整块搬到 toPath。
+       * beforeLine 是目标文件里「插到它之前」的那一段行号（1-based），null = 追加到末尾。
+       * 段内原文逐字节保留（含注释 / 空行 / @interface_id / 脚本）。
+       *
+       * 两个文件各自带 baseMtime 冲突检测：o.baseMtime 对源、o.toBaseMtime 对目标。
+       * 顺序是先写目标再写源 —— 万一第二步失败，最坏是目标多一份（可见、可重试），
+       * 绝不会「源删了、目标没写上」导致接口凭空消失。失败会尽力回滚目标。 */
+      moveSegmentToFile: async function (fromPath, fromLine, toPath, beforeLine, o) {
+        o = o || {};
+        var src, dst;
+        try { src = await store.read(fromPath); }
+        catch (e) { return { ok: false, reason: 'SRC_NOT_FOUND', error: String((e && e.message) || e) }; }
+        try { dst = await store.read(toPath); }
+        catch (e) { return { ok: false, reason: 'DST_NOT_FOUND', error: String((e && e.message) || e) }; }
+        if (o.baseMtime != null && src.mtime !== Math.round(o.baseMtime)) {
+          return { ok: false, reason: 'CONFLICT', which: 'src', current: src.mtime };
+        }
+        if (o.toBaseMtime != null && dst.mtime !== Math.round(o.toBaseMtime)) {
+          return { ok: false, reason: 'CONFLICT', which: 'dst', current: dst.mtime };
+        }
+        if (fromPath === toPath) {
+          return { ok: false, reason: 'SAME_FILE' };
+        }
+
+        var moved = moveSegmentAcrossTexts(src.text, fromLine, dst.text, beforeLine);
+        if (!moved) return { ok: false, reason: 'NOT_FOUND' };
+
+        /* 目标先写 */
+        var wDst = await store.writeText(toPath, moved.dst, { baseMtime: dst.mtime });
+        if (!wDst.ok) return { ok: false, reason: wDst.reason, which: 'dst', error: wDst.error };
+        /* 源后写 */
+        var wSrc = await store.writeText(fromPath, moved.src, { baseMtime: src.mtime });
+        if (!wSrc.ok) {
+          /* 源没删掉：把目标恢复原样，避免两边各留一份 */
+          try { await store.writeText(toPath, dst.text); } catch (e) { /* 尽力而为 */ }
+          return { ok: false, reason: wSrc.reason, which: 'src', error: wSrc.error };
+        }
+        return { ok: true, moved: true, from: fromPath, to: toPath, block: moved.block };
       },
 
       appendRequest: async function (path, req, o) {
@@ -689,6 +815,10 @@
     segments: segments,
     replaceSegment: replaceSegment,
     moveSegmentText: moveSegmentText,
+    moveSegmentAcrossTexts: moveSegmentAcrossTexts,
+    splitSegmentsRaw: splitSegmentsRaw,
+    segIndexAt: segIndexAt,
+    stripTrailingBlankLines: stripTrailingBlankLines,
     locateSegment: locateSegment,
     segIndexOfRequest: segIndexOfRequest,
     splitLines: splitLines

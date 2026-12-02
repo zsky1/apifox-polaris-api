@@ -71,6 +71,38 @@
     input.focus(); if (input.select) input.select();
   }
 
+  /* 多字段表单：fields = [{key,label,type:'text'|'select'|'textarea',value,options:[{value,label}]|html,sub}]
+   * cb(values|null)；onOk 可返回 false 阻止关闭（用于校验失败留在弹窗）。 */
+  function askForm(title, opts, fields, cb) {
+    if (typeof opts === 'function') { cb = fields; fields = opts; opts = {}; }
+    opts = opts || {};
+    var html = (fields || []).map(function (f) {
+      var lab = '<label' + (f.sub ? ' style="white-space:normal;line-height:1.5"' : '') + '>' +
+        esc(f.label || '') + (f.sub ? '<div class="sub" style="margin:2px 0 0">' + esc(f.sub) + '</div>' : '') + '</label>';
+      var ctl;
+      if (f.type === 'select') {
+        ctl = '<select data-key="' + esc(f.key) + '">' + (f.html || '') + '</select>';
+      } else if (f.type === 'textarea') {
+        ctl = '<textarea data-key="' + esc(f.key) + '" spellcheck="false">' + esc(f.value == null ? '' : f.value) + '</textarea>';
+      } else {
+        ctl = '<input type="text" data-key="' + esc(f.key) + '" value="' + esc(f.value == null ? '' : f.value) + '" spellcheck="false" />';
+      }
+      return '<div class="field">' + lab + ctl + '</div>';
+    }).join('');
+    var m = openModal(title, opts.sub, html, opts.okText || '确定', function (close) {
+      var vals = {};
+      (fields || []).forEach(function (f) {
+        var el = m.querySelector('[data-key="' + f.key + '"]');
+        vals[f.key] = el ? el.value : '';
+      });
+      var keep = cb(vals, close);
+      if (keep !== false) close();
+    });
+    var first = m.querySelector('input,select,textarea');
+    if (first) { first.focus(); if (first.select) first.select(); }
+    return m;
+  }
+
   /* 确认：cb(true|false) */
   function confirm(title, opts, cb) {
     if (typeof opts === 'function') { cb = opts; opts = {}; }
@@ -81,5 +113,5 @@
     }, function () { cb(false); });
   }
 
-  window.PD = { ask: ask, confirm: confirm };
+  window.PD = { ask: ask, confirm: confirm, askForm: askForm };
 })();
